@@ -1,0 +1,17 @@
+[package]
+name = "multiplayer-fps-client"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+multiplayer-fps-common = { path = "../multiplayer-fps-common" }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+bincode = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+# These will be used by Person 3 (rendering) and Person 2 (input handling)
+winit = { workspace = true }
+wgpu = { workspace = true }
+cgmath = { workspace = true }

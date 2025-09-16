@@ -1,0 +1,12 @@
+[package]
+name = "multiplayer-fps-server"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+multiplayer-fps-common = { path = "../multiplayer-fps-common" }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+bincode = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
