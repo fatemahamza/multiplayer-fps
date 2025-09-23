@@ -10,6 +10,8 @@ use tokio::net::UdpSocket;
 use tokio::time::{interval, Duration};
 use tracing::{info, error, warn};
 
+mod macroquad_game;
+
 pub struct GameClient {
     socket: UdpSocket,
     server_addr: SocketAddr,
@@ -288,19 +290,66 @@ impl GameClient {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
-    
+
     println!("Multiplayer FPS Client");
     println!("======================");
-    
+    println!("1. Start Macroquad game");
+    println!("2. Connect to multiplayer server");
+
+    print!("Choose option (1 or 2): ");
+    io::stdout().flush()?;
+    let mut choice = String::new();
+    io::stdin().read_line(&mut choice)?;
+
+    match choice.trim() {
+        "1" => {
+            println!("Starting Macroquad game...");
+            // Run Macroquad directly without tokio
+            return run_macroquad_sync();
+        }
+        "2" => {
+            // Run multiplayer in tokio runtime
+            return run_multiplayer();
+        }
+        _ => {
+            println!("Invalid choice, defaulting to multiplayer mode");
+            return run_multiplayer();
+        }
+    }
+}
+
+fn run_macroquad_sync() -> Result<()> {
+    // Use the window configuration macro for proper initialization
+    use macroquad::miniquad;
+
+    let config = miniquad::conf::Conf {
+        window_title: "Multiplayer FPS - Macroquad Game".to_owned(),
+        window_width: 800,
+        window_height: 600,
+        ..Default::default()
+    };
+
+    macroquad::Window::from_config(
+        macroquad::conf::Conf {
+            miniquad_conf: config,
+            ..Default::default()
+        },
+        macroquad_game::run_macroquad_game(),
+    );
+    Ok(())
+}
+
+#[tokio::main]
+async fn run_multiplayer() -> Result<()> {
+
     // Get server IP with better UX
     print!("Enter server IP address (or press Enter for localhost): ");
     io::stdout().flush()?;
     let mut server_input = String::new();
     io::stdin().read_line(&mut server_input)?;
-    
+
     let server_addr: SocketAddr = if server_input.trim().is_empty() {
         format!("127.0.0.1:{}", DEFAULT_PORT).parse()?
     } else {
@@ -310,7 +359,7 @@ async fn main() -> Result<()> {
                 format!("127.0.0.1:{}", DEFAULT_PORT).parse().unwrap()
             })
     };
-    
+
     // Get username with validation
     let username = loop {
         print!("Enter your username (3-20 characters): ");
@@ -318,19 +367,19 @@ async fn main() -> Result<()> {
         let mut username = String::new();
         io::stdin().read_line(&mut username)?;
         let username = username.trim().to_string();
-        
+
         if username.len() >= 3 && username.len() <= 20 && username.chars().all(|c| c.is_alphanumeric() || c == '_') {
             break username;
         } else {
             println!("ERROR: Username must be 3-20 characters, alphanumeric or underscore only");
         }
     };
-    
+
     println!("\nStarting client...");
     println!("Connecting to server at {}", server_addr);
-    
+
     let mut client = GameClient::new(server_addr, username).await?;
-    
+
     match client.connect().await {
         Ok(()) => {
             println!("\nConnection successful! Starting game...");
@@ -342,7 +391,7 @@ async fn main() -> Result<()> {
             std::process::exit(1);
         }
     }
-    
+
     println!("\nGoodbye!");
     Ok(())
 }
