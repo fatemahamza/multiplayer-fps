@@ -291,11 +291,19 @@ impl GameClient {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    // Check for command line argument to run macroquad directly
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() > 1 && args[1] == "macroquad" {
+        // This shouldn't be reached if we use the bin approach
+        return Ok(());
+    }
+    if args.len() > 1 && args[1] == "multiplayer" {
+        return run_multiplayer_tokio();
+    }
 
     println!("Multiplayer FPS Client");
     println!("======================");
-    println!("1. Start Macroquad game");
+    println!("1. Start Macroquad game (local maze rendering)");
     println!("2. Connect to multiplayer server");
 
     print!("Choose option (1 or 2): ");
@@ -306,43 +314,36 @@ fn main() -> Result<()> {
     match choice.trim() {
         "1" => {
             println!("Starting Macroquad game...");
-            // Run Macroquad directly without tokio
-            return run_macroquad_sync();
+            println!("Use WASD to move, mouse to aim, ESC to quit");
+
+            // Launch the macroquad binary
+            let status = std::process::Command::new("cargo")
+                .args(&["run", "--bin", "macroquad-game"])
+                .status()?;
+
+            if !status.success() {
+                println!("Failed to start Macroquad game");
+            }
+            Ok(())
         }
         "2" => {
-            // Run multiplayer in tokio runtime
-            return run_multiplayer();
+            println!("Starting multiplayer client...");
+            run_multiplayer_tokio()
         }
         _ => {
-            println!("Invalid choice, defaulting to multiplayer mode");
-            return run_multiplayer();
+            println!("Invalid choice. Please run again and choose 1 or 2.");
+            Ok(())
         }
     }
 }
 
-fn run_macroquad_sync() -> Result<()> {
-    // Use the window configuration macro for proper initialization
-    use macroquad::miniquad;
-
-    let config = miniquad::conf::Conf {
-        window_title: "Multiplayer FPS - Macroquad Game".to_owned(),
-        window_width: 800,
-        window_height: 600,
-        ..Default::default()
-    };
-
-    macroquad::Window::from_config(
-        macroquad::conf::Conf {
-            miniquad_conf: config,
-            ..Default::default()
-        },
-        macroquad_game::run_macroquad_game(),
-    );
-    Ok(())
+#[tokio::main]
+async fn run_multiplayer_tokio() -> Result<()> {
+    run_multiplayer().await
 }
 
-#[tokio::main]
 async fn run_multiplayer() -> Result<()> {
+    tracing_subscriber::fmt::init();
 
     // Get server IP with better UX
     print!("Enter server IP address (or press Enter for localhost): ");
