@@ -65,6 +65,7 @@ struct LocalPlayer {
     angle: f32,
     radius: f32,
     speed: f32,
+    rot_speed: f32,
 }
 
 impl LocalPlayer {
@@ -75,6 +76,7 @@ impl LocalPlayer {
             angle: 0.0,
             radius: 0.4,
             speed: 5.0,
+            rot_speed: 3.0,
         }
     }
     
@@ -82,21 +84,46 @@ impl LocalPlayer {
         let dt = get_frame_time();
         let mut new_x = self.x;
         let mut new_y = self.y;
-        
-        // Handle WASD movement
+
+        // First-person style movement
         if is_key_down(KeyCode::W) {
-            new_y -= self.speed * dt;
+            new_x += self.angle.cos() * self.speed * dt;
+            new_y += self.angle.sin() * self.speed * dt;
         }
         if is_key_down(KeyCode::S) {
-            new_y += self.speed * dt;
+            new_x -= self.angle.cos() * self.speed * dt;
+            new_y -= self.angle.sin() * self.speed * dt;
         }
         if is_key_down(KeyCode::A) {
-            new_x -= self.speed * dt;
+            new_x += (self.angle - std::f32::consts::PI / 2.0).cos() * self.speed * dt;
+            new_y += (self.angle - std::f32::consts::PI / 2.0).sin() * self.speed * dt;
         }
         if is_key_down(KeyCode::D) {
-            new_x += self.speed * dt;
+            new_x += (self.angle + std::f32::consts::PI / 2.0).cos() * self.speed * dt;
+            new_y += (self.angle + std::f32::consts::PI / 2.0).sin() * self.speed * dt;
         }
-        
+
+        // Rotation with arrow keys or mouse
+        if is_key_down(KeyCode::Left) {
+            self.angle -= self.rot_speed * dt;
+        }
+        if is_key_down(KeyCode::Right) {
+            self.angle += self.rot_speed * dt;
+        }
+
+        // Mouse look disabled for now - use arrow keys instead
+        // Uncomment and modify below if you want mouse look:
+        /*
+        let (mouse_x, _mouse_y) = mouse_position();
+        let screen_center_x = screen_width() / 2.0;
+        let mouse_delta_x = mouse_x - screen_center_x;
+
+        if mouse_delta_x.abs() > 1.0 {
+            self.angle += mouse_delta_x * 0.001;
+            // Would need to reset mouse position to center here
+        }
+        */
+
         // Simple collision detection - check if new position is valid
         if maze.is_valid_position(new_x, self.y) {
             self.x = new_x;
@@ -104,13 +131,20 @@ impl LocalPlayer {
         if maze.is_valid_position(self.x, new_y) {
             self.y = new_y;
         }
-        
-        // Mouse aiming
-        let (mouse_x, mouse_y) = mouse_position();
-        let screen_center_x = screen_width() / 2.0;
-        let screen_center_y = screen_height() / 2.0;
-        self.angle = (mouse_y - screen_center_y).atan2(mouse_x - screen_center_x);
     }
+}
+
+// Raycasting result for first-person rendering
+struct RayHit {
+    distance: f32,
+    wall_type: WallType,
+    hit: bool,
+}
+
+#[derive(Clone, Copy)]
+enum WallType {
+    Vertical,
+    Horizontal,
 }
 
 // Camera for smooth following
@@ -149,34 +183,181 @@ impl Camera {
     }
 }
 
+// Raycasting functions for first-person view
+fn cast_ray(maze: &SimpleMaze, start_x: f32, start_y: f32, angle: f32) -> RayHit {
+    let mut x = start_x;
+    let mut y = start_y;
+    let dx = angle.cos() * 0.02;
+    let dy = angle.sin() * 0.02;
+    let mut distance = 0.0;
+    let mut wall_type = WallType::Vertical;
+
+    while maze.is_valid_position(x, y) && distance < 20.0 {
+        let prev_x = x;
+        x += dx;
+        y += dy;
+        distance += 0.02;
+
+        if !maze.is_valid_position(x, y) {
+            // Determine wall orientation
+            if (x as i32) != (prev_x as i32) {
+                wall_type = WallType::Vertical;
+            } else {
+                wall_type = WallType::Horizontal;
+            }
+            return RayHit {
+                distance,
+                wall_type,
+                hit: true,
+            };
+        }
+    }
+
+    RayHit {
+        distance,
+        wall_type,
+        hit: false,
+    }
+}
+
+fn render_first_person_view(maze: &SimpleMaze, player: &LocalPlayer) {
+    let fov = std::f32::consts::PI / 2.0; // 90 degrees
+    let num_rays = (screen_width() / 2.0) as i32; // More rays for smoother walls
+    let ray_angle_step = fov / num_rays as f32;
+
+    // Sky gradient
+    let sky_gradient = [
+        (0.0, Color::from_rgba(0, 17, 34, 255)),  // Dark blue
+        (0.5, Color::from_rgba(0, 0, 17, 255)),   // Darker blue
+    ];
+
+    // Draw sky
+    for y in 0..(screen_height() / 2.0) as i32 {
+        let t = y as f32 / (screen_height() / 2.0);
+        let color = Color::from_rgba(
+            (sky_gradient[0].1.r as f32 * (1.0 - t) + sky_gradient[1].1.r as f32 * t) as u8,
+            (sky_gradient[0].1.g as f32 * (1.0 - t) + sky_gradient[1].1.g as f32 * t) as u8,
+            (sky_gradient[0].1.b as f32 * (1.0 - t) + sky_gradient[1].1.b as f32 * t) as u8,
+            255,
+        );
+        draw_rectangle(0.0, y as f32, screen_width(), 1.0, color);
+    }
+
+    // Draw floor
+    for y in (screen_height() / 2.0) as i32..screen_height() as i32 {
+        draw_rectangle(0.0, y as f32, screen_width(), 1.0, Color::from_rgba(0, 0, 0, 255));
+    }
+
+    // Cast rays and render walls
+    for i in 0..num_rays {
+        let ray_angle = player.angle - fov / 2.0 + i as f32 * ray_angle_step;
+        let ray_hit = cast_ray(maze, player.x, player.y, ray_angle);
+
+        if ray_hit.hit {
+            render_wall_column(i, num_rays, ray_hit);
+        }
+    }
+}
+
+fn render_wall_column(ray_index: i32, total_rays: i32, ray_hit: RayHit) {
+    let screen_x = (ray_index as f32 / total_rays as f32) * screen_width();
+    let column_width = screen_width() / total_rays as f32 + 1.0;
+
+    // Calculate wall height based on distance
+    let wall_height = (screen_height() * 0.6 / ray_hit.distance).min(screen_height() * 0.8);
+    let wall_top = (screen_height() - wall_height) / 2.0;
+
+    // Calculate brightness based on distance and wall type
+    let base_brightness = (1.0 - (ray_hit.distance / 15.0)).max(0.3);
+    let brightness = match ray_hit.wall_type {
+        WallType::Vertical => base_brightness,
+        WallType::Horizontal => base_brightness * 0.8,
+    };
+
+    let green_value = (brightness * 255.0) as u8;
+
+    // Create gradient for more realistic effect
+    let top_color = Color::from_rgba(0, (green_value as f32 * 0.9) as u8, 0, 255);
+    let mid_color = Color::from_rgba(0, green_value, 0, 255);
+    let bottom_color = Color::from_rgba(0, (green_value as f32 * 0.7) as u8, 0, 255);
+
+    // Draw wall column with gradient effect
+    let third = wall_height / 3.0;
+    draw_rectangle(screen_x, wall_top, column_width, third, top_color);
+    draw_rectangle(screen_x, wall_top + third, column_width, third, mid_color);
+    draw_rectangle(screen_x, wall_top + 2.0 * third, column_width, third, bottom_color);
+
+    // Add subtle texture lines
+    if wall_height > 30.0 && ray_index % 4 == 0 {
+        let texture_color = Color::from_rgba(0, (green_value as f32 * 0.6) as u8, 0, 80);
+        draw_line(screen_x, wall_top, screen_x, wall_top + wall_height, 1.0, texture_color);
+    }
+}
+
+fn render_minimap(maze: &SimpleMaze, player: &LocalPlayer) {
+    let minimap_size = 150.0;
+    let minimap_x = screen_width() - minimap_size - 10.0;
+    let minimap_y = 10.0;
+
+    // Draw minimap background
+    draw_rectangle(minimap_x, minimap_y, minimap_size, minimap_size, Color::from_rgba(0, 0, 0, 200));
+    draw_rectangle_lines(minimap_x, minimap_y, minimap_size, minimap_size, 2.0, GREEN);
+
+    let cell_size = minimap_size / maze.width as f32;
+
+    // Draw maze walls on minimap
+    for y in 0..maze.height {
+        for x in 0..maze.width {
+            if maze.is_wall(x, y) {
+                draw_rectangle(
+                    minimap_x + x as f32 * cell_size,
+                    minimap_y + y as f32 * cell_size,
+                    cell_size,
+                    cell_size,
+                    GREEN,
+                );
+            }
+        }
+    }
+
+    // Draw player on minimap
+    let player_minimap_x = minimap_x + player.x * cell_size;
+    let player_minimap_y = minimap_y + player.y * cell_size;
+
+    draw_circle(player_minimap_x, player_minimap_y, 3.0, YELLOW);
+
+    // Draw player direction
+    let direction_length = 8.0;
+    let end_x = player_minimap_x + player.angle.cos() * direction_length;
+    let end_y = player_minimap_y + player.angle.sin() * direction_length;
+    draw_line(player_minimap_x, player_minimap_y, end_x, end_y, 2.0, YELLOW);
+}
+
 pub async fn run_macroquad_game() {
     let maze = SimpleMaze::new();
     let mut player = LocalPlayer::new();
-    let mut camera = Camera::new();
-    let tile_size = 30.0;
     
     loop {
         // Update
         player.update(&maze);
-        camera.follow(player.x, player.y);
-        
-        // Render
-        clear_background(Color::from_hex(0x1a1a1a));
-        
-        // Draw maze
-        render_maze(&maze, &camera, tile_size);
-        
-        // Draw player
-        render_player(&player, &camera, tile_size);
-        
+
+        // Render first-person view
+        clear_background(BLACK);
+
+        // Render first-person 2D view
+        render_first_person_view(&maze, &player);
+
+        // Render minimap
+        render_minimap(&maze, &player);
+
         // Draw UI
-        render_ui(&player);
-        
+        render_first_person_ui(&player);
+
         // Exit condition
         if is_key_pressed(KeyCode::Escape) {
             break;
         }
-        
+
         next_frame().await;
     }
 }
@@ -223,6 +404,70 @@ fn render_player(player: &LocalPlayer, camera: &Camera, tile_size: f32) {
     
     // Player border for better visibility
     draw_circle_lines(screen_x, screen_y, radius, 2.0, WHITE);
+}
+
+fn render_first_person_ui(player: &LocalPlayer) {
+    // Info panel in top-left
+    let info_x = 10.0;
+    let info_y = 10.0;
+    let info_width = 200.0;
+    let info_height = 90.0;
+
+    // Draw info background
+    draw_rectangle(info_x, info_y, info_width, info_height, Color::from_rgba(0, 0, 0, 180));
+    draw_rectangle_lines(info_x, info_y, info_width, info_height, 1.0, GREEN);
+
+    // Title
+    draw_text("First-Person 2D Maze", info_x + 5.0, info_y + 20.0, 16.0, GREEN);
+
+    // Player position
+    draw_text(
+        &format!("Player: ({:.1}, {:.1})", player.x, player.y),
+        info_x + 5.0,
+        info_y + 40.0,
+        14.0,
+        WHITE,
+    );
+
+    // Player angle in degrees
+    let angle_degrees = player.angle.to_degrees();
+    draw_text(
+        &format!("Angle: {:.0}°", angle_degrees),
+        info_x + 5.0,
+        info_y + 55.0,
+        14.0,
+        WHITE,
+    );
+
+    // FPS
+    draw_text(&format!("FPS: {}", get_fps()), info_x + 5.0, info_y + 75.0, 14.0, WHITE);
+
+    // Controls panel in bottom-left
+    let controls_x = 10.0;
+    let controls_y = screen_height() - 100.0;
+    let controls_width = 200.0;
+    let controls_height = 90.0;
+
+    // Draw controls background
+    draw_rectangle(controls_x, controls_y, controls_width, controls_height, Color::from_rgba(0, 0, 0, 180));
+    draw_rectangle_lines(controls_x, controls_y, controls_width, controls_height, 1.0, GREEN);
+
+    let controls = [
+        "WASD - Move",
+        "Arrow Keys / Mouse - Look",
+        "Simple 2D sprites in 3D space",
+        "ESC - Exit",
+    ];
+
+    for (i, control) in controls.iter().enumerate() {
+        draw_text(
+            control,
+            controls_x + 5.0,
+            controls_y + 20.0 + (i as f32 * 18.0),
+            14.0,
+            LIGHTGRAY,
+        );
+    }
 }
 
 fn render_ui(player: &LocalPlayer) {
