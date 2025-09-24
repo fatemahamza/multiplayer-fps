@@ -3,6 +3,17 @@ name = "multiplayer-fps-client"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "multiplayer_fps_client"
+
+[[bin]]
+name = "multiplayer-fps-client"
+path = "src/main.rs"
+
+[[bin]]
+name = "macroquad-game"
+path = "src/bin/macroquad-game.rs"
+
 [dependencies]
 multiplayer-fps-common = { path = "../multiplayer-fps-common" }
 tokio = { workspace = true }
@@ -15,3 +26,5 @@ tracing-subscriber = { workspace = true }
 winit = { workspace = true }
 wgpu = { workspace = true }
 cgmath = { workspace = true }
+macroquad = "0.4"
+pollster = "0.3"
