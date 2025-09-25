@@ -1,6 +1,119 @@
 use macroquad::prelude::*;
 
 #[derive(Debug, Clone)]
+pub struct ShotResult {
+    pub hit_wall: bool,
+    pub hit_position: (f32, f32),
+    pub distance: f32,
+    pub direction: f32,
+}
+
+#[derive(Debug, Clone)]
+pub struct LocalShot {
+    pub start_pos: (f32, f32),
+    pub end_pos: (f32, f32),
+    pub created_at: f32,
+    pub duration: f32,
+}
+
+pub struct ShootingSystem {
+    pub shots: Vec<LocalShot>,
+    pub last_shot_time: f32,
+    pub shot_cooldown: f32,
+    pub max_shot_distance: f32,
+}
+
+impl ShootingSystem {
+    pub fn new() -> Self {
+        Self {
+            shots: Vec::new(),
+            last_shot_time: 0.0,
+            shot_cooldown: 0.3,
+            max_shot_distance: 15.0,
+        }
+    }
+
+    pub fn can_shoot(&self) -> bool {
+        get_time() as f32 - self.last_shot_time > self.shot_cooldown
+    }
+
+    pub fn try_shoot(
+        &mut self,
+        maze: &SimpleMaze,
+        collision_system: &CollisionSystem,
+        player: &LocalPlayer,
+    ) -> Option<ShotResult> {
+        if !self.can_shoot() {
+            return None;
+        }
+
+        let current_time = get_time() as f32;
+        self.last_shot_time = current_time;
+
+        let shot_direction = player.angle;
+        let max_end_x = player.x + shot_direction.cos() * self.max_shot_distance;
+        let max_end_y = player.y + shot_direction.sin() * self.max_shot_distance;
+
+        let hit_result = collision_system.raycast(maze, (player.x, player.y), (max_end_x, max_end_y));
+
+        let (hit_pos, hit_wall, distance) = match hit_result {
+            Some(hit_point) => {
+                let dist = ((hit_point.0 - player.x).powi(2) + (hit_point.1 - player.y).powi(2)).sqrt();
+                (hit_point, true, dist)
+            }
+            None => ((max_end_x, max_end_y), false, self.max_shot_distance)
+        };
+
+        let local_shot = LocalShot {
+            start_pos: (player.x, player.y),
+            end_pos: hit_pos,
+            created_at: current_time,
+            duration: 0.15,
+        };
+
+        self.shots.push(local_shot);
+
+        Some(ShotResult {
+            hit_wall,
+            hit_position: hit_pos,
+            distance,
+            direction: shot_direction,
+        })
+    }
+
+    pub fn update(&mut self) {
+        let current_time = get_time() as f32;
+        self.shots.retain(|shot| current_time - shot.created_at < shot.duration);
+    }
+
+    pub fn render_minimap_shots(&self, minimap_x: f32, minimap_y: f32, minimap_size: f32, maze_size: f32) {
+        let current_time = get_time() as f32;
+        let scale = minimap_size / maze_size;
+        
+        for shot in &self.shots {
+            let age = current_time - shot.created_at;
+            let alpha = ((shot.duration - age) / shot.duration).max(0.0);
+            
+            let start_minimap = (
+                minimap_x + shot.start_pos.0 * scale,
+                minimap_y + shot.start_pos.1 * scale,
+            );
+            let end_minimap = (
+                minimap_x + shot.end_pos.0 * scale,
+                minimap_y + shot.end_pos.1 * scale,
+            );
+
+            let trail_color = Color::new(1.0, 0.2, 0.0, alpha);
+            draw_line(start_minimap.0, start_minimap.1, end_minimap.0, end_minimap.1, 2.0, trail_color);
+
+            if shot.end_pos.0 != shot.start_pos.0 || shot.end_pos.1 != shot.start_pos.1 {
+                draw_circle(end_minimap.0, end_minimap.1, 2.0, Color::new(1.0, 1.0, 0.0, alpha));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct AABB {
     pub min_x: f32,
     pub min_y: f32,
@@ -65,8 +178,6 @@ impl CollisionSystem {
         new_pos: (f32, f32),
         radius: f32,
     ) -> (f32, f32) {
-        let player_aabb = AABB::from_circle(new_pos.0, new_pos.1, radius);
-        
         let min_grid_x = ((new_pos.0 - radius).floor() as i32).max(0) as usize;
         let max_grid_x = ((new_pos.0 + radius).ceil() as i32).min(maze.width as i32 - 1) as usize;
         let min_grid_y = ((new_pos.1 - radius).floor() as i32).max(0) as usize;
@@ -188,17 +299,16 @@ impl CollisionSystem {
     }
 }
 
-struct SimpleMaze {
-    width: usize,
-    height: usize,
-    walls: Vec<Vec<bool>>,
+pub struct SimpleMaze {
+    pub width: usize,
+    pub height: usize,
+    pub walls: Vec<Vec<bool>>,
 }
 
 impl SimpleMaze {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let mut walls = vec![vec![false; 25]; 25];
         
-        // Create border walls
         for x in 0..25 {
             walls[0][x] = true;
             walls[24][x] = true;
@@ -208,7 +318,6 @@ impl SimpleMaze {
             walls[y][24] = true;
         }
         
-        // Add some interior walls for testing
         for x in 5..20 {
             walls[5][x] = true;
             walls[19][x] = true;
@@ -218,27 +327,28 @@ impl SimpleMaze {
             walls[y][19] = true;
         }
         
-        // Add some scattered obstacles
         walls[10][10] = true;
         walls[10][11] = true;
         walls[11][10] = true;
         walls[15][15] = true;
         
-        Self {
-            width: 25,
-            height: 25,
-            walls,
+        for x in 8..17 {
+            walls[12][x] = false;
         }
+        walls[12][7] = true;
+        walls[12][17] = true;
+        
+        Self { width: 25, height: 25, walls }
     }
     
-    fn is_wall(&self, x: usize, y: usize) -> bool {
+    pub fn is_wall(&self, x: usize, y: usize) -> bool {
         if x >= self.width || y >= self.height {
             return true;
         }
         self.walls[y][x]
     }
     
-    fn is_valid_position(&self, x: f32, y: f32) -> bool {
+    pub fn is_valid_position(&self, x: f32, y: f32) -> bool {
         let grid_x = x as usize;
         let grid_y = y as usize;
         !self.is_wall(grid_x, grid_y)
@@ -246,75 +356,34 @@ impl SimpleMaze {
 }
 
 // Player state for local movement
-struct LocalPlayer {
-    x: f32,
-    y: f32,
-    angle: f32,
-    radius: f32,
-    speed: f32,
-    rot_speed: f32,
+pub struct LocalPlayer {
+    pub x: f32,
+    pub y: f32,
+    pub angle: f32,
+    pub radius: f32,
+    pub speed: f32,
+    pub rot_speed: f32,
 }
 
 impl LocalPlayer {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             x: 2.0,
             y: 2.0,
             angle: 0.0,
-            radius: 0.8,
+            radius: 0.4,
             speed: 5.0,
             rot_speed: 3.0,
         }
     }
     
-    fn update(&mut self, maze: &SimpleMaze) {
-        let dt = get_frame_time();
-        let mut new_x = self.x;
-        let mut new_y = self.y;
-
-        // First-person style movement
-        if is_key_down(KeyCode::W) {
-            new_x += self.angle.cos() * self.speed * dt;
-            new_y += self.angle.sin() * self.speed * dt;
-        }
-        if is_key_down(KeyCode::S) {
-            new_x -= self.angle.cos() * self.speed * dt;
-            new_y -= self.angle.sin() * self.speed * dt;
-        }
-        if is_key_down(KeyCode::A) {
-            new_x += (self.angle - std::f32::consts::PI / 2.0).cos() * self.speed * dt;
-            new_y += (self.angle - std::f32::consts::PI / 2.0).sin() * self.speed * dt;
-        }
-        if is_key_down(KeyCode::D) {
-            new_x += (self.angle + std::f32::consts::PI / 2.0).cos() * self.speed * dt;
-            new_y += (self.angle + std::f32::consts::PI / 2.0).sin() * self.speed * dt;
-        }
-
-        // Rotation with arrow keys
-        if is_key_down(KeyCode::Left) {
-            self.angle -= self.rot_speed * dt;
-        }
-        if is_key_down(KeyCode::Right) {
-            self.angle += self.rot_speed * dt;
-        }
-
-        // Simple collision detection - check if new position is valid
-        if maze.is_valid_position(new_x, self.y) {
-            self.x = new_x;
-        }
-        if maze.is_valid_position(self.x, new_y) {
-            self.y = new_y;
-        }
-    }
-
-    fn update_with_collision(&mut self, maze: &SimpleMaze, collision_system: &CollisionSystem) {
+    pub fn update_with_collision(&mut self, maze: &SimpleMaze, collision_system: &CollisionSystem) {
         let dt = get_frame_time();
         let old_x = self.x;
         let old_y = self.y;
         let mut new_x = self.x;
         let mut new_y = self.y;
 
-        // Calculate intended movement
         if is_key_down(KeyCode::W) {
             new_x += self.angle.cos() * self.speed * dt;
             new_y += self.angle.sin() * self.speed * dt;
@@ -332,7 +401,6 @@ impl LocalPlayer {
             new_y += (self.angle + std::f32::consts::PI / 2.0).sin() * self.speed * dt;
         }
 
-        // Handle rotation
         if is_key_down(KeyCode::Left) {
             self.angle -= self.rot_speed * dt;
         }
@@ -340,12 +408,8 @@ impl LocalPlayer {
             self.angle += self.rot_speed * dt;
         }
 
-        // Apply collision detection with sliding
         let corrected_pos = collision_system.check_collision_with_sliding(
-            maze,
-            (old_x, old_y),
-            (new_x, new_y),
-            self.radius,
+            maze, (old_x, old_y), (new_x, new_y), self.radius,
         );
 
         self.x = corrected_pos.0;
@@ -353,7 +417,158 @@ impl LocalPlayer {
     }
 }
 
-// Raycasting result for first-person rendering
+// Shooting input handling
+pub fn handle_shooting_input(
+    player: &LocalPlayer,
+    shooting_system: &mut ShootingSystem,
+    maze: &SimpleMaze,
+    collision_system: &CollisionSystem,
+) -> Option<ShotResult> {
+    let should_shoot = is_mouse_button_pressed(MouseButton::Left) || is_key_pressed(KeyCode::Space);
+    if should_shoot {
+        shooting_system.try_shoot(maze, collision_system, player)
+    } else {
+        None
+    }
+}
+
+// Crosshair for first-person aiming
+pub fn render_crosshair(shooting_system: &ShootingSystem) {
+    let center_x = screen_width() / 2.0;
+    let center_y = screen_height() / 2.0;
+    let size = 10.0;
+    let thickness = 2.0;
+
+    let crosshair_color = if shooting_system.can_shoot() { WHITE } else { ORANGE };
+
+    draw_line(center_x - size, center_y, center_x + size, center_y, thickness, crosshair_color);
+    draw_line(center_x, center_y - size, center_x, center_y + size, thickness, crosshair_color);
+    draw_circle(center_x, center_y, 2.0, RED);
+
+    if !shooting_system.can_shoot() {
+        let current_time = get_time() as f32;
+        let time_since_shot = current_time - shooting_system.last_shot_time;
+        let progress = (time_since_shot / shooting_system.shot_cooldown).min(1.0);
+        
+        let radius = 20.0;
+        let segments = 32;
+        let angle_per_segment = 2.0 * std::f32::consts::PI / segments as f32;
+        let progress_segments = (progress * segments as f32) as i32;
+        
+        for i in 0..progress_segments {
+            let angle1 = i as f32 * angle_per_segment - std::f32::consts::PI / 2.0;
+            let angle2 = (i + 1) as f32 * angle_per_segment - std::f32::consts::PI / 2.0;
+            
+            let x1 = center_x + angle1.cos() * radius;
+            let y1 = center_y + angle1.sin() * radius;
+            let x2 = center_x + angle2.cos() * radius;
+            let y2 = center_y + angle2.sin() * radius;
+            
+            draw_line(x1, y1, x2, y2, 3.0, YELLOW);
+        }
+    }
+}
+
+pub fn render_minimap_with_shooting(maze: &SimpleMaze, player: &LocalPlayer, shooting_system: &ShootingSystem) {
+    let minimap_size = 160.0;
+    let minimap_x = screen_width() - minimap_size - 10.0;
+    let minimap_y = 10.0;
+
+    draw_rectangle(minimap_x, minimap_y, minimap_size, minimap_size, Color::from_rgba(0, 0, 0, 220));
+    draw_rectangle_lines(minimap_x, minimap_y, minimap_size, minimap_size, 2.0, GREEN);
+
+    let cell_size = minimap_size / maze.width as f32;
+
+    for y in 0..maze.height {
+        for x in 0..maze.width {
+            if maze.is_wall(x, y) {
+                draw_rectangle(
+                    minimap_x + x as f32 * cell_size,
+                    minimap_y + y as f32 * cell_size,
+                    cell_size, cell_size, DARKGREEN,
+                );
+            }
+        }
+    }
+
+    shooting_system.render_minimap_shots(minimap_x, minimap_y, minimap_size, maze.width as f32);
+
+    let player_minimap_x = minimap_x + player.x * cell_size;
+    let player_minimap_y = minimap_y + player.y * cell_size;
+    let radius_pixels = player.radius * cell_size;
+
+    draw_circle_lines(player_minimap_x, player_minimap_y, radius_pixels, 1.0, Color::from_rgba(255, 0, 0, 100));
+    draw_circle(player_minimap_x, player_minimap_y, 4.0, YELLOW);
+
+    let direction_length = 12.0;
+    let end_x = player_minimap_x + player.angle.cos() * direction_length;
+    let end_y = player_minimap_y + player.angle.sin() * direction_length;
+    
+    let aim_color = if shooting_system.can_shoot() { YELLOW } else { ORANGE };
+    let line_thickness = if shooting_system.can_shoot() { 3.0 } else { 2.0 };
+    
+    draw_line(player_minimap_x, player_minimap_y, end_x, end_y, line_thickness, aim_color);
+    draw_circle(end_x, end_y, 2.0, aim_color);
+}
+
+pub fn render_shooting_ui(player: &LocalPlayer, shooting_system: &ShootingSystem) {
+    let info_x = 10.0;
+    let info_y = 10.0;
+    let info_width = 260.0;
+    let info_height = 140.0;
+
+    draw_rectangle(info_x, info_y, info_width, info_height, Color::from_rgba(0, 0, 0, 200));
+    draw_rectangle_lines(info_x, info_y, info_width, info_height, 2.0, GREEN);
+
+    draw_text("MAZE WARS - SHOOTING DEMO", info_x + 5.0, info_y + 20.0, 16.0, GREEN);
+    draw_text(&format!("Position: ({:.1}, {:.1})", player.x, player.y), info_x + 5.0, info_y + 40.0, 14.0, WHITE);
+
+    let angle_degrees = player.angle.to_degrees();
+    draw_text(&format!("Facing: {:.0}°", angle_degrees), info_x + 5.0, info_y + 60.0, 14.0, WHITE);
+
+    let can_shoot = shooting_system.can_shoot();
+    let status_text = if can_shoot { "READY TO FIRE" } else { "RELOADING..." };
+    let status_color = if can_shoot { GREEN } else { ORANGE };
+    
+    draw_text(&format!("Weapon: {}", status_text), info_x + 5.0, info_y + 80.0, 14.0, status_color);
+
+    if !can_shoot {
+        let current_time = get_time() as f32;
+        let time_since_shot = current_time - shooting_system.last_shot_time;
+        let progress = (time_since_shot / shooting_system.shot_cooldown).min(1.0);
+        
+        let bar_width = 150.0;
+        let bar_height = 8.0;
+        let bar_x = info_x + 5.0;
+        let bar_y = info_y + 100.0;
+        
+        draw_rectangle(bar_x, bar_y, bar_width, bar_height, DARKGRAY);
+        draw_rectangle(bar_x, bar_y, bar_width * progress, bar_height, ORANGE);
+        draw_rectangle_lines(bar_x, bar_y, bar_width, bar_height, 1.0, WHITE);
+    }
+
+    draw_text(&format!("FPS: {}", get_fps()), info_x + 5.0, info_y + 120.0, 14.0, WHITE);
+}
+
+pub fn render_controls_ui() {
+    let controls_x = 10.0;
+    let controls_y = screen_height() - 110.0;
+    let controls_width = 260.0;
+    let controls_height = 100.0;
+
+    draw_rectangle(controls_x, controls_y, controls_width, controls_height, Color::from_rgba(0, 0, 0, 200));
+    draw_rectangle_lines(controls_x, controls_y, controls_width, controls_height, 1.0, GREEN);
+
+    let controls = [
+        "WASD - Move around maze", "Arrow Keys - Turn/Look", "LEFT CLICK / SPACE - Shoot",
+        "Watch minimap for shot trails!", "ESC - Exit game",
+    ];
+
+    for (i, control) in controls.iter().enumerate() {
+        draw_text(control, controls_x + 5.0, controls_y + 15.0 + (i as f32 * 16.0), 13.0, LIGHTGRAY);
+    }
+}
+
 struct RayHit {
     distance: f32,
     wall_type: WallType,
@@ -366,43 +581,6 @@ enum WallType {
     Horizontal,
 }
 
-// Camera for smooth following
-struct Camera {
-    x: f32,
-    y: f32,
-    target_x: f32,
-    target_y: f32,
-    smoothing: f32,
-}
-
-impl Camera {
-    fn new() -> Self {
-        Self {
-            x: 0.0,
-            y: 0.0,
-            target_x: 0.0,
-            target_y: 0.0,
-            smoothing: 8.0,
-        }
-    }
-    
-    fn follow(&mut self, target_x: f32, target_y: f32) {
-        self.target_x = target_x;
-        self.target_y = target_y;
-        
-        let dt = get_frame_time();
-        self.x += (self.target_x - self.x) * self.smoothing * dt;
-        self.y += (self.target_y - self.y) * self.smoothing * dt;
-    }
-    
-    fn world_to_screen(&self, world_x: f32, world_y: f32, tile_size: f32) -> (f32, f32) {
-        let screen_x = (world_x - self.x) * tile_size + screen_width() / 2.0;
-        let screen_y = (world_y - self.y) * tile_size + screen_height() / 2.0;
-        (screen_x, screen_y)
-    }
-}
-
-// Raycasting functions for first-person view
 fn cast_ray(maze: &SimpleMaze, start_x: f32, start_y: f32, angle: f32) -> RayHit {
     let mut x = start_x;
     let mut y = start_y;
@@ -423,19 +601,11 @@ fn cast_ray(maze: &SimpleMaze, start_x: f32, start_y: f32, angle: f32) -> RayHit
             } else {
                 wall_type = WallType::Horizontal;
             }
-            return RayHit {
-                distance,
-                wall_type,
-                hit: true,
-            };
+            return RayHit { distance, wall_type, hit: true };
         }
     }
 
-    RayHit {
-        distance,
-        wall_type,
-        hit: false,
-    }
+    RayHit { distance, wall_type, hit: false }
 }
 
 fn render_first_person_view(maze: &SimpleMaze, player: &LocalPlayer) {
@@ -443,30 +613,18 @@ fn render_first_person_view(maze: &SimpleMaze, player: &LocalPlayer) {
     let num_rays = (screen_width() / 2.0) as i32;
     let ray_angle_step = fov / num_rays as f32;
 
-    // Sky gradient
-    let sky_gradient = [
-        (0.0, Color::from_rgba(0, 17, 34, 255)),
-        (0.5, Color::from_rgba(0, 0, 17, 255)),
-    ];
-
-    // Draw sky
     for y in 0..(screen_height() / 2.0) as i32 {
         let t = y as f32 / (screen_height() / 2.0);
         let color = Color::from_rgba(
-            (sky_gradient[0].1.r as f32 * (1.0 - t) + sky_gradient[1].1.r as f32 * t) as u8,
-            (sky_gradient[0].1.g as f32 * (1.0 - t) + sky_gradient[1].1.g as f32 * t) as u8,
-            (sky_gradient[0].1.b as f32 * (1.0 - t) + sky_gradient[1].1.b as f32 * t) as u8,
-            255,
+            (30.0 * (1.0 - t)) as u8, (50.0 * (1.0 - t)) as u8, (80.0 * (1.0 - t)) as u8, 255,
         );
         draw_rectangle(0.0, y as f32, screen_width(), 1.0, color);
     }
 
-    // Draw floor
     for y in (screen_height() / 2.0) as i32..screen_height() as i32 {
-        draw_rectangle(0.0, y as f32, screen_width(), 1.0, Color::from_rgba(0, 0, 0, 255));
+        draw_rectangle(0.0, y as f32, screen_width(), 1.0, Color::from_rgba(20, 20, 20, 255));
     }
 
-    // Cast rays and render walls
     for i in 0..num_rays {
         let ray_angle = player.angle - fov / 2.0 + i as f32 * ray_angle_step;
         let ray_hit = cast_ray(maze, player.x, player.y, ray_angle);
@@ -491,7 +649,6 @@ fn render_wall_column(ray_index: i32, total_rays: i32, ray_hit: RayHit) {
     };
 
     let green_value = (brightness * 255.0) as u8;
-
     let top_color = Color::from_rgba(0, (green_value as f32 * 0.9) as u8, 0, 255);
     let mid_color = Color::from_rgba(0, green_value, 0, 255);
     let bottom_color = Color::from_rgba(0, (green_value as f32 * 0.7) as u8, 0, 255);
@@ -507,119 +664,41 @@ fn render_wall_column(ray_index: i32, total_rays: i32, ray_hit: RayHit) {
     }
 }
 
-fn render_minimap(maze: &SimpleMaze, player: &LocalPlayer) {
-    let minimap_size = 150.0;
-    let minimap_x = screen_width() - minimap_size - 10.0;
-    let minimap_y = 10.0;
-
-    draw_rectangle(minimap_x, minimap_y, minimap_size, minimap_size, Color::from_rgba(0, 0, 0, 200));
-    draw_rectangle_lines(minimap_x, minimap_y, minimap_size, minimap_size, 2.0, GREEN);
-
-    let cell_size = minimap_size / maze.width as f32;
-
-    for y in 0..maze.height {
-        for x in 0..maze.width {
-            if maze.is_wall(x, y) {
-                draw_rectangle(
-                    minimap_x + x as f32 * cell_size,
-                    minimap_y + y as f32 * cell_size,
-                    cell_size,
-                    cell_size,
-                    GREEN,
-                );
-            }
-        }
-    }
-
-    let player_minimap_x = minimap_x + player.x * cell_size;
-    let player_minimap_y = minimap_y + player.y * cell_size;
-
-    draw_circle(player_minimap_x, player_minimap_y, 3.0, YELLOW);
-
-    let direction_length = 8.0;
-    let end_x = player_minimap_x + player.angle.cos() * direction_length;
-    let end_y = player_minimap_y + player.angle.sin() * direction_length;
-    draw_line(player_minimap_x, player_minimap_y, end_x, end_y, 2.0, YELLOW);
-}
-
 pub async fn run_macroquad_game() {
     let maze = SimpleMaze::new();
     let mut player = LocalPlayer::new();
-    let collision_system = CollisionSystem::new(1.0); // Create collision system
+    let collision_system = CollisionSystem::new(1.0);
+    let mut shooting_system = ShootingSystem::new();
+    
+    println!("=== MAZE WARS - SHOOTING SYSTEM ===");
+    println!("Left click or SPACE to shoot!");
+    println!("Watch the minimap for shot trails!");
+    println!("WASD to move, Arrow keys to turn");
     
     loop {
-        // Use improved collision detection
         player.update_with_collision(&maze, &collision_system);
 
-        // Render first-person view
-        clear_background(BLACK);
+        if let Some(shot_result) = handle_shooting_input(&player, &mut shooting_system, &maze, &collision_system) {
+            println!("SHOT FIRED! Hit wall: {}, Distance: {:.1}", shot_result.hit_wall, shot_result.distance);
+        }
 
+        shooting_system.update();
+
+        clear_background(BLACK);
+        
         render_first_person_view(&maze, &player);
-        render_minimap(&maze, &player);
-        render_first_person_ui(&player);
+        
+        render_crosshair(&shooting_system);
+        
+        render_minimap_with_shooting(&maze, &player, &shooting_system);
+        
+        render_shooting_ui(&player, &shooting_system);
+        render_controls_ui();
 
         if is_key_pressed(KeyCode::Escape) {
             break;
         }
 
         next_frame().await;
-    }
-}
-
-fn render_first_person_ui(player: &LocalPlayer) {
-    let info_x = 10.0;
-    let info_y = 10.0;
-    let info_width = 200.0;
-    let info_height = 110.0;
-
-    draw_rectangle(info_x, info_y, info_width, info_height, Color::from_rgba(0, 0, 0, 180));
-    draw_rectangle_lines(info_x, info_y, info_width, info_height, 1.0, GREEN);
-
-    draw_text("First-Person 2D Maze", info_x + 5.0, info_y + 20.0, 16.0, GREEN);
-    draw_text("WITH COLLISION SLIDING", info_x + 5.0, info_y + 35.0, 14.0, YELLOW);
-
-    draw_text(
-        &format!("Player: ({:.1}, {:.1})", player.x, player.y),
-        info_x + 5.0,
-        info_y + 55.0,
-        14.0,
-        WHITE,
-    );
-
-    let angle_degrees = player.angle.to_degrees();
-    draw_text(
-        &format!("Angle: {:.0}°", angle_degrees),
-        info_x + 5.0,
-        info_y + 70.0,
-        14.0,
-        WHITE,
-    );
-
-    draw_text(&format!("FPS: {}", get_fps()), info_x + 5.0, info_y + 90.0, 14.0, WHITE);
-
-    let controls_x = 10.0;
-    let controls_y = screen_height() - 120.0;
-    let controls_width = 200.0;
-    let controls_height = 110.0;
-
-    draw_rectangle(controls_x, controls_y, controls_width, controls_height, Color::from_rgba(0, 0, 0, 180));
-    draw_rectangle_lines(controls_x, controls_y, controls_width, controls_height, 1.0, GREEN);
-
-    let controls = [
-        "WASD - Move",
-        "Arrow Keys - Look",
-        "Now with wall sliding!",
-        "Try moving into walls",
-        "ESC - Exit",
-    ];
-
-    for (i, control) in controls.iter().enumerate() {
-        draw_text(
-            control,
-            controls_x + 5.0,
-            controls_y + 20.0 + (i as f32 * 18.0),
-            14.0,
-            LIGHTGRAY,
-        );
     }
 }
