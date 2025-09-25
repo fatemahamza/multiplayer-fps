@@ -1,4 +1,25 @@
 use macroquad::prelude::*;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use multiplayer_fps_common::{DEFAULT_PORT, ClientMessage, ServerMessage};
+use tokio::net::UdpSocket;
+use anyhow::Result;
+use std::time::Duration;
+
+#[derive(PartialEq)]
+enum GameState {
+    Menu,
+    Connecting,
+    Playing,
+}
+
+#[derive(PartialEq, Clone)]
+enum ConnectionStatus {
+    Connecting,
+    Connected,
+    Failed(String),
+}
 
 #[derive(Debug, Clone)]
 pub struct ShotResult {
@@ -665,40 +686,378 @@ fn render_wall_column(ray_index: i32, total_rays: i32, ray_hit: RayHit) {
 }
 
 pub async fn run_macroquad_game() {
+    let mut game_state = GameState::Menu;
+    let mut username = String::new();
+    let mut server_ip = String::new();
+    let mut cursor_pos = 0; // 0 for username, 1 for server_ip
+    let mut connect_start_time: Option<f64> = None;
+    let connection_status = Arc::new(Mutex::new(ConnectionStatus::Connecting));
+
     let maze = SimpleMaze::new();
     let mut player = LocalPlayer::new();
     let collision_system = CollisionSystem::new(1.0);
     let mut shooting_system = ShootingSystem::new();
-    
-    println!("=== MAZE WARS - SHOOTING SYSTEM ===");
-    println!("Left click or SPACE to shoot!");
-    println!("Watch the minimap for shot trails!");
-    println!("WASD to move, Arrow keys to turn");
-    
+
     loop {
-        player.update_with_collision(&maze, &collision_system);
+        match game_state {
+            GameState::Menu => {
+                clear_background(BLACK);
 
-        if let Some(shot_result) = handle_shooting_input(&player, &mut shooting_system, &maze, &collision_system) {
-            println!("SHOT FIRED! Hit wall: {}, Distance: {:.1}", shot_result.hit_wall, shot_result.distance);
-        }
+                // Draw menu UI
+                render_menu(&username, &server_ip, cursor_pos);
 
-        shooting_system.update();
+                // Handle menu input
+                if let Some(input_char) = get_char_pressed() {
+                    if input_char.is_alphanumeric() || input_char == '_' || input_char == '.' {
+                        if cursor_pos == 0 && username.len() < 20 {
+                            username.push(input_char);
+                        } else if cursor_pos == 1 && server_ip.len() < 50 {
+                            server_ip.push(input_char);
+                        }
+                    }
+                }
 
-        clear_background(BLACK);
-        
-        render_first_person_view(&maze, &player);
-        
-        render_crosshair(&shooting_system);
-        
-        render_minimap_with_shooting(&maze, &player, &shooting_system);
-        
-        render_shooting_ui(&player, &shooting_system);
-        render_controls_ui();
+                if is_key_pressed(KeyCode::Backspace) {
+                    if cursor_pos == 0 && !username.is_empty() {
+                        username.pop();
+                    } else if cursor_pos == 1 && !server_ip.is_empty() {
+                        server_ip.pop();
+                    }
+                }
 
-        if is_key_pressed(KeyCode::Escape) {
-            break;
+                if is_key_pressed(KeyCode::Tab) || is_key_pressed(KeyCode::Down) {
+                    cursor_pos = (cursor_pos + 1) % 2;
+                }
+
+                if is_key_pressed(KeyCode::Up) {
+                    cursor_pos = if cursor_pos == 0 { 1 } else { 0 };
+                }
+
+                if is_key_pressed(KeyCode::Enter) {
+                    if !username.is_empty() && username.len() >= 3 {
+                        // Move to connecting state and start real connection
+                        game_state = GameState::Connecting;
+                        connect_start_time = Some(get_time());
+
+                        // Start connection in background thread
+                        let final_server_ip = if server_ip.is_empty() {
+                            "127.0.0.1".to_string()
+                        } else {
+                            server_ip.clone()
+                        };
+
+                        let username_clone = username.clone();
+                        let status_clone = Arc::clone(&connection_status);
+
+                        thread::spawn(move || {
+                            let rt = tokio::runtime::Runtime::new().unwrap();
+                            rt.block_on(async {
+                                match attempt_connection(final_server_ip, username_clone).await {
+                                    Ok(_) => {
+                                        *status_clone.lock().unwrap() = ConnectionStatus::Connected;
+                                    }
+                                    Err(e) => {
+                                        *status_clone.lock().unwrap() = ConnectionStatus::Failed(e.to_string());
+                                    }
+                                }
+                            });
+                        });
+                    }
+                }
+
+                if is_key_pressed(KeyCode::Escape) {
+                    break;
+                }
+            }
+
+            GameState::Connecting => {
+                clear_background(BLACK);
+
+                // Check connection status
+                let status = {
+                    let guard = connection_status.lock().unwrap();
+                    guard.clone()
+                };
+
+                match status {
+                    ConnectionStatus::Connecting => {
+                        render_connecting_screen(&username, &server_ip, "Connecting to server...");
+
+                        // Timeout after 10 seconds
+                        if let Some(start_time) = connect_start_time {
+                            if get_time() - start_time > 10.0 {
+                                *connection_status.lock().unwrap() = ConnectionStatus::Failed("Connection timeout".to_string());
+                            }
+                        }
+                    }
+                    ConnectionStatus::Connected => {
+                        render_connecting_screen(&username, &server_ip, "Connected! Starting game...");
+
+                        // Auto-transition to playing after showing success message
+                        if let Some(start_time) = connect_start_time {
+                            if get_time() - start_time > 1.0 {  // Show success for 1 second
+                                game_state = GameState::Playing;
+                                connect_start_time = None;
+                            }
+                        }
+                    }
+                    ConnectionStatus::Failed(error) => {
+                        let error_msg = format!("Connection failed: {}", error);
+                        render_connecting_screen(&username, &server_ip, &error_msg);
+
+                        // Show error for 3 seconds, then go back to menu
+                        if let Some(start_time) = connect_start_time {
+                            if get_time() - start_time > 3.0 {
+                                game_state = GameState::Menu;
+                                connect_start_time = None;
+                                *connection_status.lock().unwrap() = ConnectionStatus::Connecting; // Reset status
+                            }
+                        }
+                    }
+                }
+
+                // Allow escape to go back
+                if is_key_pressed(KeyCode::Escape) {
+                    game_state = GameState::Menu;
+                    connect_start_time = None;
+                    *connection_status.lock().unwrap() = ConnectionStatus::Connecting; // Reset status
+                }
+            }
+
+            GameState::Playing => {
+                player.update_with_collision(&maze, &collision_system);
+
+                if let Some(shot_result) = handle_shooting_input(&player, &mut shooting_system, &maze, &collision_system) {
+                    println!("SHOT FIRED! Hit wall: {}, Distance: {:.1}", shot_result.hit_wall, shot_result.distance);
+                }
+
+                shooting_system.update();
+
+                clear_background(BLACK);
+
+                render_first_person_view(&maze, &player);
+
+                render_crosshair(&shooting_system);
+
+                render_minimap_with_shooting(&maze, &player, &shooting_system);
+
+                render_playing_ui(&player, &shooting_system, &username);
+
+                if is_key_pressed(KeyCode::Escape) {
+                    game_state = GameState::Menu;
+                }
+            }
         }
 
         next_frame().await;
     }
 }
+
+fn render_menu(username: &str, server_ip: &str, cursor_pos: usize) {
+    let center_x = screen_width() / 2.0;
+    let center_y = screen_height() / 2.0;
+
+    // Title
+    draw_text("MULTIPLAYER FPS", center_x - 120.0, center_y - 120.0, 32.0, GREEN);
+
+    // Username input
+    let username_y = center_y - 40.0;
+    draw_text("Username:", center_x - 200.0, username_y, 20.0, WHITE);
+
+    let username_color = if cursor_pos == 0 { YELLOW } else { WHITE };
+    let username_bg_color = if cursor_pos == 0 { Color::new(0.2, 0.2, 0.0, 1.0) } else { Color::new(0.1, 0.1, 0.1, 1.0) };
+
+    draw_rectangle(center_x - 100.0, username_y - 25.0, 200.0, 30.0, username_bg_color);
+    draw_rectangle_lines(center_x - 100.0, username_y - 25.0, 200.0, 30.0, 2.0, username_color);
+    draw_text(username, center_x - 95.0, username_y, 20.0, username_color);
+
+    // Server IP input
+    let server_y = center_y + 20.0;
+    draw_text("Server IP (empty for localhost):", center_x - 200.0, server_y, 20.0, WHITE);
+
+    let server_color = if cursor_pos == 1 { YELLOW } else { WHITE };
+    let server_bg_color = if cursor_pos == 1 { Color::new(0.2, 0.2, 0.0, 1.0) } else { Color::new(0.1, 0.1, 0.1, 1.0) };
+
+    draw_rectangle(center_x - 100.0, server_y - 25.0, 200.0, 30.0, server_bg_color);
+    draw_rectangle_lines(center_x - 100.0, server_y - 25.0, 200.0, 30.0, 2.0, server_color);
+    let display_ip = if server_ip.is_empty() { "127.0.0.1" } else { server_ip };
+    draw_text(display_ip, center_x - 95.0, server_y, 20.0, server_color);
+
+    // Instructions
+    draw_text("Press TAB to switch fields", center_x - 100.0, center_y + 80.0, 16.0, LIGHTGRAY);
+    draw_text("Press ENTER to connect", center_x - 90.0, center_y + 100.0, 16.0, LIGHTGRAY);
+    draw_text("Press ESC to exit", center_x - 70.0, center_y + 120.0, 16.0, LIGHTGRAY);
+
+    // Validation message
+    if !username.is_empty() && username.len() < 3 {
+        draw_text("Username must be at least 3 characters", center_x - 150.0, center_y + 150.0, 16.0, RED);
+    }
+}
+
+fn render_connecting_screen(username: &str, server_ip: &str, status_message: &str) {
+    let center_x = screen_width() / 2.0;
+    let center_y = screen_height() / 2.0;
+
+    // Determine color based on message content
+    let message_color = if status_message.contains("Connected") {
+        GREEN
+    } else if status_message.contains("failed") || status_message.contains("timeout") {
+        RED
+    } else {
+        YELLOW
+    };
+
+    draw_text(status_message, center_x - 140.0, center_y - 40.0, 20.0, message_color);
+    draw_text(&format!("Username: {}", username), center_x - 100.0, center_y, 16.0, WHITE);
+    let display_ip = if server_ip.is_empty() { "127.0.0.1" } else { server_ip };
+    draw_text(&format!("Server: {}:{}", display_ip, DEFAULT_PORT), center_x - 100.0, center_y + 20.0, 16.0, WHITE);
+
+    // Animated dots only when connecting
+    if status_message.contains("Connecting") {
+        let time = get_time() as f32;
+        let dots = match ((time * 2.0) as i32) % 4 {
+            0 => "",
+            1 => ".",
+            2 => "..",
+            _ => "...",
+        };
+        draw_text(&format!("Please wait{}", dots), center_x - 60.0, center_y + 50.0, 16.0, LIGHTGRAY);
+    }
+
+    draw_text("Press ESC to go back", center_x - 90.0, center_y + 80.0, 14.0, LIGHTGRAY);
+}
+
+fn render_playing_ui(player: &LocalPlayer, shooting_system: &ShootingSystem, username: &str) {
+    let info_x = 10.0;
+    let info_y = 10.0;
+    let info_width = 260.0;
+    let info_height = 160.0;
+
+    draw_rectangle(info_x, info_y, info_width, info_height, Color::from_rgba(0, 0, 0, 200));
+    draw_rectangle_lines(info_x, info_y, info_width, info_height, 2.0, GREEN);
+
+    draw_text("MULTIPLAYER FPS", info_x + 5.0, info_y + 20.0, 16.0, GREEN);
+    draw_text(&format!("Player: {}", username), info_x + 5.0, info_y + 40.0, 14.0, YELLOW);
+    draw_text(&format!("Position: ({:.1}, {:.1})", player.x, player.y), info_x + 5.0, info_y + 60.0, 14.0, WHITE);
+
+    let angle_degrees = player.angle.to_degrees();
+    draw_text(&format!("Facing: {:.0}°", angle_degrees), info_x + 5.0, info_y + 80.0, 14.0, WHITE);
+
+    let can_shoot = shooting_system.can_shoot();
+    let status_text = if can_shoot { "READY TO FIRE" } else { "RELOADING..." };
+    let status_color = if can_shoot { GREEN } else { ORANGE };
+
+    draw_text(&format!("Weapon: {}", status_text), info_x + 5.0, info_y + 100.0, 14.0, status_color);
+
+    if !can_shoot {
+        let current_time = get_time() as f32;
+        let time_since_shot = current_time - shooting_system.last_shot_time;
+        let progress = (time_since_shot / shooting_system.shot_cooldown).min(1.0);
+
+        let bar_width = 150.0;
+        let bar_height = 8.0;
+        let bar_x = info_x + 5.0;
+        let bar_y = info_y + 120.0;
+
+        draw_rectangle(bar_x, bar_y, bar_width, bar_height, DARKGRAY);
+        draw_rectangle(bar_x, bar_y, bar_width * progress, bar_height, ORANGE);
+        draw_rectangle_lines(bar_x, bar_y, bar_width, bar_height, 1.0, WHITE);
+    }
+
+    draw_text(&format!("FPS: {}", get_fps()), info_x + 5.0, info_y + 140.0, 14.0, WHITE);
+
+    // Show connection status
+    draw_text("Status: Connected", info_x + 150.0, info_y + 40.0, 12.0, GREEN);
+
+    // Controls
+    let controls_x = 10.0;
+    let controls_y = screen_height() - 90.0;
+    let controls_width = 260.0;
+    let controls_height = 80.0;
+
+    draw_rectangle(controls_x, controls_y, controls_width, controls_height, Color::from_rgba(0, 0, 0, 200));
+    draw_rectangle_lines(controls_x, controls_y, controls_width, controls_height, 1.0, GREEN);
+
+    let controls = [
+        "WASD - Move", "Arrows - Turn", "CLICK/SPACE - Shoot", "ESC - Menu",
+    ];
+
+    for (i, control) in controls.iter().enumerate() {
+        draw_text(control, controls_x + 5.0, controls_y + 15.0 + (i as f32 * 16.0), 13.0, LIGHTGRAY);
+    }
+}
+
+// Simplified GameClient for connection testing
+struct SimpleGameClient {
+    socket: UdpSocket,
+    server_addr: SocketAddr,
+    username: String,
+}
+
+impl SimpleGameClient {
+    async fn new(server_addr: SocketAddr, username: String) -> Result<Self> {
+        let socket = UdpSocket::bind("0.0.0.0:0").await?;
+
+        Ok(Self {
+            socket,
+            server_addr,
+            username,
+        })
+    }
+
+    async fn connect(&mut self) -> Result<()> {
+        println!("Connecting to server...");
+
+        let message = ClientMessage::Connect {
+            username: self.username.clone(),
+        };
+
+        self.send_message(&message).await?;
+
+        // Wait for connection response with timeout
+        let mut buf = [0u8; 1024];
+        let timeout_duration = Duration::from_secs(5);
+
+        let result = tokio::time::timeout(timeout_duration, self.socket.recv(&mut buf)).await;
+
+        match result {
+            Ok(Ok(size)) => {
+                if let Ok(ServerMessage::Connected { player_id }) =
+                    bincode::deserialize::<ServerMessage>(&buf[..size]) {
+                    println!("Connected successfully as player {}", player_id);
+                    return Ok(());
+                }
+            }
+            Ok(Err(e)) => return Err(anyhow::anyhow!("Socket error: {}", e)),
+            Err(_) => return Err(anyhow::anyhow!("Connection timeout")),
+        }
+
+        Err(anyhow::anyhow!("Failed to receive connection confirmation"))
+    }
+
+    async fn send_message(&self, message: &ClientMessage) -> Result<()> {
+        let data = bincode::serialize(message)?;
+        self.socket.send_to(&data, self.server_addr).await?;
+        Ok(())
+    }
+}
+
+async fn attempt_connection(server_ip: String, username: String) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let server_addr: SocketAddr = format!("{}:{}", server_ip, DEFAULT_PORT).parse()?;
+
+    println!("Attempting to connect to {} with username '{}'", server_addr, username);
+
+    let mut client = SimpleGameClient::new(server_addr, username).await?;
+
+    // Attempt connection
+    client.connect().await?;
+
+    println!("Successfully connected to server!");
+
+    // Send disconnect message to clean up
+    let disconnect_msg = ClientMessage::Disconnect;
+    let _ = client.send_message(&disconnect_msg).await;
+
+    Ok(())
+}
+

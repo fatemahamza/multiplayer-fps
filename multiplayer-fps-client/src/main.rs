@@ -291,50 +291,27 @@ impl GameClient {
 }
 
 fn main() -> Result<()> {
-    // Check for command line argument to run macroquad directly
+    // Check for command line argument to run multiplayer directly
     let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 && args[1] == "macroquad" {
-        // This shouldn't be reached if we use the bin approach
-        return Ok(());
-    }
     if args.len() > 1 && args[1] == "multiplayer" {
         return run_multiplayer_tokio();
     }
 
     println!("Multiplayer FPS Client");
     println!("======================");
-    println!("1. Start Macroquad game (local maze rendering)");
-    println!("2. Connect to multiplayer server");
+    println!("Starting game with integrated UI...");
+    println!("Enter your username and server in the game window");
+    println!("Use WASD to move, mouse to aim, ESC to quit");
 
-    print!("Choose option (1 or 2): ");
-    io::stdout().flush()?;
-    let mut choice = String::new();
-    io::stdin().read_line(&mut choice)?;
+    // Launch the macroquad binary directly - this is now the main experience
+    let status = std::process::Command::new("cargo")
+        .args(&["run", "--bin", "macroquad-game"])
+        .status()?;
 
-    match choice.trim() {
-        "1" => {
-            println!("Starting Macroquad game...");
-            println!("Use WASD to move, mouse to aim, ESC to quit");
-
-            // Launch the macroquad binary
-            let status = std::process::Command::new("cargo")
-                .args(&["run", "--bin", "macroquad-game"])
-                .status()?;
-
-            if !status.success() {
-                println!("Failed to start Macroquad game");
-            }
-            Ok(())
-        }
-        "2" => {
-            println!("Starting multiplayer client...");
-            run_multiplayer_tokio()
-        }
-        _ => {
-            println!("Invalid choice. Please run again and choose 1 or 2.");
-            Ok(())
-        }
+    if !status.success() {
+        println!("Failed to start game");
     }
+    Ok(())
 }
 
 #[tokio::main]

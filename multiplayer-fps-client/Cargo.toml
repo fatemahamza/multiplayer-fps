@@ -2,6 +2,7 @@
 name = "multiplayer-fps-client"
 version = "0.1.0"
 edition = "2021"
+default-run = "macroquad-game"
 
 [lib]
 name = "multiplayer_fps_client"
