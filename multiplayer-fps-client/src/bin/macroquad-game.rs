@@ -1,6 +1,6 @@
-use multiplayer_fps_client::macroquad_game;
+use multiplayer_fps_client::game::run_game;
 
 #[macroquad::main("Multiplayer FPS - Macroquad Game")]
 async fn main() {
-    macroquad_game::run_macroquad_game().await;
+    run_game().await;
 }
