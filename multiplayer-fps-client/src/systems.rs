@@ -291,7 +291,7 @@ impl SimpleMaze {
         false
     }
 
-    pub fn render_first_person_view(&self, player: &PlayerSystem) {
+    pub fn render_first_person_view(&self, player: &PlayerSystem, other_players: &HashMap<u32, Player>) {
         let fov = std::f32::consts::PI / 2.0;
         let num_rays = (screen_width() / 2.0) as i32;
         let ray_angle_step = fov / num_rays as f32;
@@ -327,6 +327,8 @@ impl SimpleMaze {
                 self.render_wall_column(i, num_rays, ray_hit);
             }
         }
+
+        self.render_players(player, other_players, fov);
     }
 
     fn cast_ray(&self, start_x: f32, start_y: f32, angle: f32) -> RayHit {
@@ -364,6 +366,54 @@ impl SimpleMaze {
             distance,
             wall_type,
             hit: false,
+        }
+    }
+
+    fn render_players(
+        &self,
+        player: &PlayerSystem,
+        other_players: &HashMap<u32, Player>,
+        fov: f32,
+    ) {
+        for (_, other_player) in other_players {
+            let dx = other_player.position.x - player.x;
+            let dy = other_player.position.y - player.y;
+            let distance = (dx * dx + dy * dy).sqrt();
+
+            if distance > 15.0 {
+                continue; // Too far away
+            }
+
+            // Calculate angle relative to player's view
+            let angle_to_player = dy.atan2(dx);
+            let relative_angle = angle_to_player - player.angle;
+
+            // Normalize angle to [-PI, PI]
+            let mut normalized_angle = relative_angle;
+            while normalized_angle > std::f32::consts::PI {
+                normalized_angle -= 2.0 * std::f32::consts::PI;
+            }
+            while normalized_angle < -std::f32::consts::PI {
+                normalized_angle += 2.0 * std::f32::consts::PI;
+            }
+
+            // Check if player is within field of view
+            if normalized_angle.abs() <= fov / 2.0 {
+                // Calculate screen position
+                let screen_x = (normalized_angle / fov + 0.5) * screen_width();
+                let screen_y = screen_height() / 2.0;
+
+                // Calculate size based on distance
+                let sprite_size = (50.0 / distance).min(150.0).max(35.0);
+
+                // Calculate brightness
+                let brightness = (1.0 - (distance / 15.0)).max(0.3);
+                let red_value = (brightness * 255.0) as u8;
+                let color = Color::from_rgba(red_value, 0, 0, 255);
+
+                // Draw the player as a circle
+                draw_circle(screen_x, screen_y, sprite_size, color);
+            }
         }
     }
 
@@ -431,6 +481,6 @@ impl Systems {
     }
 
     pub fn render_first_person_view(&self) {
-        self.maze.render_first_person_view(&self.player);
+        self.maze.render_first_person_view(&self.player, &self.other_players);
     }
 }

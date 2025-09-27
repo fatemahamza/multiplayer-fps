@@ -91,19 +91,10 @@ impl Game {
                                         self.my_player_id = client.player_id;
                                     }
 
-                                    systems.other_players.clear();
-                                    println!("  Cleared other_players, now processing...");
-
+                                    // Don't clear - just update existing players and add new ones
                                     for (player_id, player) in game_state.players {
-                                        println!(
-                                            "  Processing player {}: '{}'",
-                                            player_id, player.username
-                                        );
                                         if Some(player_id) != client.player_id {
-                                            println!("    -> Adding as other player");
                                             systems.other_players.insert(player_id, player);
-                                        } else {
-                                            println!("    -> Skipping (this is me)");
                                         }
                                     }
 
@@ -117,6 +108,16 @@ impl Game {
                                 ServerMessage::Connected { player_id } => {
                                     println!("[NETWORK] Connected as player {}", player_id);
                                     self.my_player_id = Some(player_id);
+                                }
+
+                                ServerMessage::PlayerLeft { player_id } => {
+                                    println!("[NETWORK] Player {} left", player_id);
+                                    systems.other_players.remove(&player_id);
+                                    println!(
+                                        "[NETWORK] Removed player {}, remaining players: {}",
+                                        player_id,
+                                        systems.other_players.len()
+                                    );
                                 }
 
                                 _ => {}
@@ -135,6 +136,20 @@ impl Game {
                         }
                     }
                 }
+            }
+
+            // Check if the window is being closed
+            if macroquad::input::is_quit_requested() {
+                // Send disconnect message
+                if let Some(client) = self.network_client.lock().unwrap().as_ref() {
+                    let disconnect_msg = ClientMessage::Disconnect;
+                    let data = bincode::serialize(&disconnect_msg).unwrap();
+                    let _ = client.socket.send_to(&data, client.server_addr);
+
+                    // Give it a moment to send
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                return; // Exit the game loop
             }
 
             // Render
