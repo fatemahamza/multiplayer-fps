@@ -453,37 +453,34 @@ impl GameServer {
         maze: &Maze,
     ) -> Option<(u32, Position)> {
         let max_range = 15.0;
-        let step_size = 0.1;
+        let step_size = 0.05;
         let steps = (max_range / step_size) as i32;
 
         let dx = direction.cos() * step_size;
         let dy = direction.sin() * step_size;
-
         let mut current_pos = start_pos.clone();
 
-        for _step in 0..steps {
+        for step in 0..steps {
             current_pos.x += dx;
             current_pos.y += dy;
 
-            // Check wall collision
             if !maze.is_valid_position(&current_pos) {
-                break; // Hit wall, stop raycast
+                break;
             }
 
-            // Check player collision
             for (player_id, (player, _, _)) in players {
                 if *player_id != shooter_id && player.is_alive {
                     let distance = current_pos.distance_to(&player.position);
-                    if distance <= PLAYER_RADIUS {
+
+                    if distance <= 0.2 {
                         return Some((*player_id, current_pos.clone()));
                     }
                 }
             }
         }
 
-        None // No hit
+        None
     }
-
     async fn game_tick(
         players: Arc<RwLock<HashMap<u32, (Player, SocketAddr, Instant)>>>,
         _projectiles: Arc<RwLock<Vec<Projectile>>>,

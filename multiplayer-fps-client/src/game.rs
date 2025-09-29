@@ -195,11 +195,15 @@ impl Game {
                                 systems.shooting.try_shoot(&systems.player, &systems.maze)
                             {
                                 println!(
-                                    "[SHOOT] Local shot fired! Distance: {:.1}",
-                                    shot_result.distance
+                                    "[CLIENT] Shot fired from ({:.2}, {:.2}) angle {:.2}",
+                                    systems.player.x, systems.player.y, systems.player.angle
                                 );
 
                                 if let Some(client) = self.network_client.lock().unwrap().as_ref() {
+                                    println!(
+                                        "[CLIENT] Sending shoot command with angle {:.2}",
+                                        systems.player.angle
+                                    );
                                     if let Err(e) = client.send_shoot(systems.player.angle).await {
                                         println!("[NETWORK] Failed to send shoot command: {}", e);
                                     }
