@@ -1,8 +1,7 @@
 use anyhow::Result;
 use multiplayer_fps_common::{
-    circle_intersects_circle, current_time_ms, point_in_circle, ClientMessage, GameState, Maze,
-    MazeDifficulty, Player, Position, Projectile, ServerMessage, DEFAULT_PORT, PLAYER_RADIUS,
-    PROJECTILE_DAMAGE,
+    current_time_ms, ClientMessage, GameState, Maze, MazeDifficulty, Player, Position, Projectile,
+    ServerMessage, DEFAULT_PORT, MAX_HEALTH, PLAYER_RADIUS,
 };
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -20,6 +19,14 @@ struct PlayerSnapshot {
     timestamp: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Copy)]
+pub enum GamePhase {
+    WaitingForPlayers,
+    Countdown,
+    InProgress,
+    GameOver,
+}
+
 pub struct GameServer {
     socket: Arc<UdpSocket>,
     players: Arc<RwLock<HashMap<u32, (Player, SocketAddr, Instant)>>>,
@@ -27,8 +34,12 @@ pub struct GameServer {
     next_player_id: Arc<RwLock<u32>>,
     next_projectile_id: Arc<RwLock<u32>>,
     maze: Arc<RwLock<Maze>>,
-    player_history: Arc<RwLock<HashMap<u32, Vec<PlayerSnapshot>>>>, // For lag compensation
+    player_history: Arc<RwLock<HashMap<u32, Vec<PlayerSnapshot>>>>,
     last_tick: Arc<RwLock<Instant>>,
+    game_phase: Arc<RwLock<GamePhase>>,
+    countdown_start: Arc<RwLock<Option<Instant>>>,
+    min_players: usize,
+    countdown_duration: Duration,
 }
 
 impl GameServer {
@@ -36,20 +47,20 @@ impl GameServer {
         let socket = UdpSocket::bind(format!("0.0.0.0:{}", port)).await?;
         info!("Server listening on port {}", port);
 
-        // Create maze based on environment or default to medium difficulty
-        let difficulty = std::env::var("MAZE_DIFFICULTY")
-            .map(|d| match d.as_str() {
-                "easy" => MazeDifficulty::Easy,
-                "hard" => MazeDifficulty::Hard,
-                _ => MazeDifficulty::Medium,
-            })
-            .unwrap_or(MazeDifficulty::Medium);
+        // Generate random difficulty for each server instance
+        let difficulties = [
+            MazeDifficulty::Easy,
+            MazeDifficulty::Medium,
+            MazeDifficulty::Hard,
+        ];
+        let random_seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+        let difficulty_index = (random_seed % 3) as usize;
+        let selected_difficulty = difficulties[difficulty_index].clone();
 
-        let maze = Maze::generate(25, 25, difficulty);
-        info!(
-            "Generated {:?} maze ({}x{})",
-            maze.difficulty, maze.width, maze.height
-        );
+        let maze = Maze::generate(25, 25, selected_difficulty.clone());
 
         Ok(Self {
             socket: Arc::new(socket),
@@ -60,6 +71,10 @@ impl GameServer {
             maze: Arc::new(RwLock::new(maze)),
             player_history: Arc::new(RwLock::new(HashMap::new())),
             last_tick: Arc::new(RwLock::new(Instant::now())),
+            game_phase: Arc::new(RwLock::new(GamePhase::WaitingForPlayers)),
+            countdown_start: Arc::new(RwLock::new(None)),
+            min_players: 2,
+            countdown_duration: Duration::from_secs(10),
         })
     }
 
@@ -72,6 +87,10 @@ impl GameServer {
         let game_loop_socket = Arc::clone(&self.socket);
         let game_loop_maze = Arc::clone(&self.maze);
         let game_loop_last_tick = Arc::clone(&self.last_tick);
+        let game_loop_phase = Arc::clone(&self.game_phase);
+        let game_loop_countdown = Arc::clone(&self.countdown_start);
+        let min_players = self.min_players;
+        let countdown_duration = self.countdown_duration;
 
         tokio::spawn(async move {
             let mut ticker = interval(Duration::from_millis(16)); // ~60 FPS
@@ -83,6 +102,10 @@ impl GameServer {
                     game_loop_socket.clone(),
                     game_loop_maze.clone(),
                     game_loop_last_tick.clone(),
+                    game_loop_phase.clone(),
+                    game_loop_countdown.clone(),
+                    min_players,
+                    countdown_duration,
                 )
                 .await;
             }
@@ -112,6 +135,7 @@ impl GameServer {
                             self.socket.clone(),
                             self.maze.clone(),
                             self.next_projectile_id.clone(),
+                            self.game_phase.clone(),
                         )
                         .await;
                     } else {
@@ -124,6 +148,7 @@ impl GameServer {
             }
         }
     }
+
     async fn handle_client_message(
         message: ClientMessage,
         client_addr: SocketAddr,
@@ -132,6 +157,7 @@ impl GameServer {
         socket: Arc<UdpSocket>,
         maze: Arc<RwLock<Maze>>,
         next_projectile_id: Arc<RwLock<u32>>,
+        game_phase: Arc<RwLock<GamePhase>>,
     ) {
         match message {
             ClientMessage::Connect { username } => {
@@ -155,10 +181,25 @@ impl GameServer {
                 // Add player to the game
                 players_write.insert(player_id, (new_player.clone(), client_addr, Instant::now()));
 
-                // Send immediate confirmation to the new player
-                let confirmation = ServerMessage::Connected { player_id };
+                // Check current game phase
+                let current_phase = *game_phase.read().await;
+                let player_count = players_write.len();
 
-                // Send confirmation multiple times for reliability
+                println!(
+                    "[LOBBY] Player '{}' joined. Players: {}/{} minimum (Phase: {:?})",
+                    username, player_count, 2, current_phase
+                );
+
+                let maze_difficulty = {
+                    let maze_read = maze.read().await;
+                    maze_read.difficulty.clone()
+                };
+
+                // Send immediate confirmation to the new player
+                let confirmation = ServerMessage::Connected {
+                    player_id,
+                    maze_difficulty,
+                };
                 for attempt in 1..=3 {
                     GameServer::send_to_client_static(&confirmation, client_addr, &socket).await;
                     if attempt < 3 {
@@ -166,31 +207,57 @@ impl GameServer {
                     }
                 }
 
-                // Create the updated game state
-                let current_projectiles = projectiles.read().await.clone();
-                let mut force_game_players = HashMap::new();
-                let mut force_addresses = Vec::new();
-
-                for (id, (player, addr, _)) in players_write.iter() {
-                    force_game_players.insert(*id, player.clone());
-                    force_addresses.push(*addr);
-                }
-
-                let force_game_state = GameState {
-                    players: force_game_players,
-                    projectiles: current_projectiles,
-                    level: 1,
-                    timestamp: current_time_ms(),
+                // Send lobby status based on current phase and player count
+                let lobby_message = match current_phase {
+                    GamePhase::WaitingForPlayers => {
+                        if player_count >= 2 {
+                            format!(
+                                "LOBBY: {} players ready - starting countdown soon!",
+                                player_count
+                            )
+                        } else {
+                            format!(
+                                "LOBBY: Waiting for {} more players to start",
+                                2 - player_count
+                            )
+                        }
+                    }
+                    GamePhase::Countdown => "COUNTDOWN: Match starting soon!".to_string(),
+                    GamePhase::InProgress => "Match: In progress".to_string(),
+                    GamePhase::GameOver => "LOBBY: Game ended, waiting for new Match".to_string(),
                 };
 
-                let force_message = ServerMessage::GameStateUpdate(force_game_state);
+                let status_msg = ServerMessage::Error(lobby_message);
+                GameServer::send_to_client_static(&status_msg, client_addr, &socket).await;
 
-                // Send this message multiple times to each client to ensure delivery
-                for (i, addr) in force_addresses.iter().enumerate() {
-                    for attempt in 1..=10 {
-                        GameServer::send_to_client_static(&force_message, *addr, &socket).await;
-                        tokio::time::sleep(tokio::time::Duration::from_millis(2)).await;
+                // Broadcast player joined message to other players
+                let joined_message = ServerMessage::PlayerJoined {
+                    player: new_player.clone(),
+                };
+                for (_, (_, other_addr, _)) in players_write.iter() {
+                    if *other_addr != client_addr {
+                        GameServer::send_to_client_static(&joined_message, *other_addr, &socket)
+                            .await;
                     }
+                }
+
+                if matches!(current_phase, GamePhase::InProgress) {
+                    let current_projectiles = projectiles.read().await.clone();
+                    let mut game_players = HashMap::new();
+
+                    for (id, (player, _, _)) in players_write.iter() {
+                        game_players.insert(*id, player.clone());
+                    }
+
+                    let game_state = GameState {
+                        players: game_players,
+                        projectiles: current_projectiles,
+                        level: 1,
+                        timestamp: current_time_ms(),
+                    };
+
+                    let state_message = ServerMessage::GameStateUpdate(game_state);
+                    GameServer::send_to_client_static(&state_message, client_addr, &socket).await;
                 }
 
                 drop(players_write);
@@ -204,19 +271,17 @@ impl GameServer {
             } => {
                 let mut players_write = players.write().await;
 
-                // Find the player and update last_seen time
-                if let Some((player_id, (player, _, last_seen))) = players_write
+                if let Some((_player_id, (player, _, last_seen))) = players_write
                     .iter_mut()
                     .find(|(_, (_, addr, _))| *addr == client_addr)
                 {
-                    let player_id = *player_id;
                     let maze_read = maze.read().await;
 
-                    // Validate the new position
-                    if maze_read.is_valid_position(&position) {
+                    // Validate the new position and only update if player is alive
+                    if player.is_alive && maze_read.is_valid_position(&position) {
                         player.position = position.clone();
                         player.angle = angle;
-                        *last_seen = Instant::now(); // Update last seen time
+                        *last_seen = Instant::now();
                     }
 
                     drop(maze_read);
@@ -230,18 +295,34 @@ impl GameServer {
                 timestamp: _,
                 sequence: _,
             } => {
+                // Only allow shooting if game is in progress
+                let current_phase = *game_phase.read().await;
+                if current_phase != GamePhase::InProgress {
+                    println!(
+                        "[SERVER] Player attempted to shoot during {:?} phase - blocked",
+                        current_phase
+                    );
+                    return;
+                }
+
                 let mut players_write = players.write().await;
 
-                // Find the shooting player and update last_seen time
                 if let Some((player_id, (player, _, last_seen))) = players_write
                     .iter_mut()
                     .find(|(_, (_, addr, _))| *addr == client_addr)
                 {
-                    let player_id = *player_id;
-                    let projectile_position = player.position.clone();
-                    *last_seen = Instant::now(); // Update last seen time
+                    let shooter_id = *player_id;
 
-                    // Generate projectile ID and use correct argument order
+                    // Only allow shooting if player is alive
+                    if !player.is_alive {
+                        println!("[SERVER] Dead player {} attempted to shoot", shooter_id);
+                        drop(players_write);
+                        return;
+                    }
+
+                    let projectile_position = player.position.clone();
+                    *last_seen = Instant::now();
+
                     let projectile_id = {
                         let mut next_id = next_projectile_id.write().await;
                         let id = *next_id;
@@ -249,18 +330,95 @@ impl GameServer {
                         id
                     };
 
-                    // Correct argument order for Projectile::new
-                    let projectile = Projectile::new(
-                        projectile_id,       // Projectile ID (1st argument)
-                        projectile_position, // Position (2nd argument)
-                        direction,           // Direction (3rd argument)
-                        player_id,           // Owner ID (4th argument)
+                    let projectile =
+                        Projectile::new(projectile_id, projectile_position, direction, shooter_id);
+
+                    println!(
+                        "[SERVER] Player {} fired projectile {} in direction {:.2}",
+                        shooter_id, projectile_id, direction
                     );
 
-                    // Add to projectiles list
-                    let mut projectiles_write = projectiles.write().await;
-                    projectiles_write.push(projectile.clone());
-                    drop(projectiles_write);
+                    let maze_read = maze.read().await;
+                    let hit_result = Self::perform_hitscan(
+                        &projectile.position,
+                        direction,
+                        shooter_id,
+                        &players_write,
+                        &*maze_read,
+                    )
+                    .await;
+                    drop(maze_read);
+
+                    if let Some((target_id, hit_pos)) = hit_result {
+                        println!(
+                            "[SERVER] HITSCAN HIT! Player {} hit player {} at ({:.1}, {:.1})",
+                            shooter_id, target_id, hit_pos.x, hit_pos.y
+                        );
+
+                        if let Some((target_player, _, _)) = players_write.get_mut(&target_id) {
+                            target_player.health = 0;
+                            target_player.is_alive = false;
+
+                            if let Some((shooter_player, _, _)) = players_write.get_mut(&shooter_id)
+                            {
+                                shooter_player.score += 1;
+                                println!(
+                                    "[SERVER] Player {} eliminated player {}! New score: {}",
+                                    shooter_id, target_id, shooter_player.score
+                                );
+                            }
+
+                            let hit_message = ServerMessage::ProjectileHit {
+                                projectile_id,
+                                target_player_id: target_id,
+                                damage: MAX_HEALTH,
+                                new_health: 0,
+                            };
+                            Self::broadcast_to_all_static(&hit_message, &players_write, &socket)
+                                .await;
+
+                            let death_message = ServerMessage::PlayerDied {
+                                player_id: target_id,
+                            };
+                            Self::broadcast_to_all_static(&death_message, &players_write, &socket)
+                                .await;
+
+                            let alive_players: Vec<_> = players_write
+                                .values()
+                                .filter(|(player, _, _)| player.is_alive)
+                                .collect();
+
+                            if alive_players.len() == 1 {
+                                let winner = alive_players[0].0.clone();
+
+                                *game_phase.write().await = GamePhase::GameOver;
+
+                                let victory_msg = ServerMessage::Error(format!(
+                                    "VICTORY: {} wins the Match!",
+                                    winner.username
+                                ));
+                                Self::broadcast_to_all_static(
+                                    &victory_msg,
+                                    &players_write,
+                                    &socket,
+                                )
+                                .await;
+                            } else if alive_players.is_empty() {
+                                *game_phase.write().await = GamePhase::GameOver;
+
+                                let draw_msg = ServerMessage::Error(
+                                    "DRAW: All players eliminated!".to_string(),
+                                );
+                                Self::broadcast_to_all_static(&draw_msg, &players_write, &socket)
+                                    .await;
+                            }
+                        }
+                    } else {
+                        println!(
+                            "[SERVER] Player {} missed with projectile {}",
+                            shooter_id, projectile_id
+                        );
+                    }
                 }
 
                 drop(players_write);
@@ -269,49 +427,16 @@ impl GameServer {
             ClientMessage::Disconnect => {
                 let mut players_write = players.write().await;
 
-                // Find and remove the player
                 if let Some((player_id, (player, _))) = players_write
                     .iter()
                     .find(|(_, (_, addr, _))| *addr == client_addr)
                     .map(|(id, (p, a, _))| (*id, (p.clone(), *a)))
                 {
                     players_write.remove(&player_id);
-
                     // Send PlayerLeft message to remaining players
                     let disconnect_msg = ServerMessage::PlayerLeft { player_id };
                     for (_, (_, addr, _)) in players_write.iter() {
                         GameServer::send_to_client_static(&disconnect_msg, *addr, &socket).await;
-                    }
-
-                    // Send updated game state to all remaining players
-                    if !players_write.is_empty() {
-                        let mut game_players = HashMap::new();
-                        let mut addresses = Vec::new();
-
-                        for (id, (player, addr, _)) in players_write.iter() {
-                            game_players.insert(*id, player.clone());
-                            addresses.push(*addr);
-                        }
-
-                        let current_projectiles = projectiles.read().await.clone();
-
-                        let updated_state = GameState {
-                            players: game_players,
-                            projectiles: current_projectiles,
-                            level: 1,
-                            timestamp: current_time_ms(),
-                        };
-
-                        let state_message = ServerMessage::GameStateUpdate(updated_state);
-
-                        // Send reliable update to remaining players
-                        for addr in addresses {
-                            for _ in 1..=3 {
-                                GameServer::send_to_client_static(&state_message, addr, &socket)
-                                    .await;
-                                tokio::time::sleep(tokio::time::Duration::from_millis(5)).await;
-                            }
-                        }
                     }
                 }
 
@@ -319,207 +444,249 @@ impl GameServer {
             }
         }
     }
-    async fn get_historical_position(&self, player_id: u32, timestamp: u64) -> Option<Position> {
-        let history = self.player_history.read().await;
-        if let Some(player_history) = history.get(&player_id) {
-            // Find the closest historical position to the timestamp
-            let mut best_match = None;
-            let mut best_diff = u64::MAX;
 
-            for snapshot in player_history {
-                let diff = if snapshot.timestamp > timestamp {
-                    snapshot.timestamp - timestamp
-                } else {
-                    timestamp - snapshot.timestamp
-                };
+    async fn perform_hitscan(
+        start_pos: &Position,
+        direction: f32,
+        shooter_id: u32,
+        players: &HashMap<u32, (Player, SocketAddr, Instant)>,
+        maze: &Maze,
+    ) -> Option<(u32, Position)> {
+        let max_range = 15.0;
+        let step_size = 0.1;
+        let steps = (max_range / step_size) as i32;
 
-                if diff < best_diff {
-                    best_diff = diff;
-                    best_match = Some(snapshot.position.clone());
-                }
+        let dx = direction.cos() * step_size;
+        let dy = direction.sin() * step_size;
+
+        let mut current_pos = start_pos.clone();
+
+        for _step in 0..steps {
+            current_pos.x += dx;
+            current_pos.y += dy;
+
+            // Check wall collision
+            if !maze.is_valid_position(&current_pos) {
+                break; // Hit wall, stop raycast
             }
 
-            best_match
-        } else {
-            None
+            // Check player collision
+            for (player_id, (player, _, _)) in players {
+                if *player_id != shooter_id && player.is_alive {
+                    let distance = current_pos.distance_to(&player.position);
+                    if distance <= PLAYER_RADIUS {
+                        return Some((*player_id, current_pos.clone()));
+                    }
+                }
+            }
         }
+
+        None // No hit
     }
 
     async fn game_tick(
         players: Arc<RwLock<HashMap<u32, (Player, SocketAddr, Instant)>>>,
-        projectiles: Arc<RwLock<Vec<Projectile>>>,
+        _projectiles: Arc<RwLock<Vec<Projectile>>>,
         socket: Arc<UdpSocket>,
-        maze: Arc<RwLock<Maze>>,
+        _maze: Arc<RwLock<Maze>>,
         last_tick: Arc<RwLock<Instant>>,
+        game_phase: Arc<RwLock<GamePhase>>,
+        countdown_start: Arc<RwLock<Option<Instant>>>,
+        min_players: usize,
+        countdown_duration: Duration,
     ) {
         let now = Instant::now();
-        
-        // TIMEOUT DETECTION - Add this at the very beginning
+
+        // TIMEOUT DETECTION
         {
             let mut players_write = players.write().await;
-            let timeout_duration = Duration::from_secs(10); // 10 second timeout
+            let timeout_duration = Duration::from_secs(15);
             let mut timed_out_players = Vec::new();
-            
-            // Find players who haven't been seen recently
-            for (player_id, (player, addr, last_seen)) in players_write.iter() {
+
+            for (player_id, (player, _addr, last_seen)) in players_write.iter() {
                 if now.duration_since(*last_seen) > timeout_duration {
                     timed_out_players.push((*player_id, player.username.clone()));
                 }
             }
-            
-            // Remove timed out players and send notifications
+
             for (player_id, username) in timed_out_players {
                 println!("[SERVER] Player {} '{}' timed out", player_id, username);
                 players_write.remove(&player_id);
-                
-                // Send PlayerLeft message to remaining players
+
                 let disconnect_msg = ServerMessage::PlayerLeft { player_id };
                 for (_, (_, addr, _)) in players_write.iter() {
                     Self::send_to_client_static(&disconnect_msg, *addr, &socket).await;
                 }
             }
-            
+
             drop(players_write);
         }
-        
-        let dt = {
-            let mut last = last_tick.write().await;
-            let delta = now.duration_since(*last).as_secs_f32();
-            *last = now;
-            delta
-        };
 
-        // CRITICAL: Read players first to get current count
+        // GAME PHASE MANAGEMENT
+        let mut current_phase = *game_phase.read().await;
         let players_read = players.read().await;
-        let current_player_count = players_read.len();
+        let player_count = players_read.len();
         drop(players_read);
 
-        // Only proceed if we have players
-        if current_player_count == 0 {
-            return;
-        }
+        match current_phase {
+            GamePhase::WaitingForPlayers => {
+                if player_count >= min_players {
+                    println!("[LOBBY] Starting countdown with {} players", player_count);
+                    *game_phase.write().await = GamePhase::Countdown;
+                    *countdown_start.write().await = Some(now);
+                    current_phase = GamePhase::Countdown;
 
-        // Update projectiles and handle collisions
-        let mut projectiles_write = projectiles.write().await;
-        let mut players_write = players.write().await;
-        let maze_read = maze.read().await;
+                    // Broadcast countdown start
+                    let status_msg =
+                        ServerMessage::Error("COUNTDOWN: Match starts in 10 seconds!".to_string());
+                    let players_read = players.read().await;
+                    for (_, (_, addr, _)) in players_read.iter() {
+                        Self::send_to_client_static(&status_msg, *addr, &socket).await;
+                    }
+                    drop(players_read);
+                } else {
+                    // Send periodic lobby updates every 2 seconds
+                    let last_update = *last_tick.read().await;
+                    if now.duration_since(last_update).as_secs() >= 2 {
+                        let lobby_msg = format!(
+                            "LOBBY: Waiting for {} more players to start",
+                            min_players - player_count
+                        );
+                        let status_message = ServerMessage::Error(lobby_msg);
 
-        // Track hits for this frame
-        let mut hits = Vec::new();
-        let mut deaths = Vec::new();
-
-        // Update projectile positions and check for collisions
-        projectiles_write.retain_mut(|projectile| {
-            projectile.update(dt);
-
-            // Check wall collision
-            if !maze_read.is_valid_position(&projectile.position) {
-                return false; // Remove projectile that hit wall
-            }
-
-            // Check player collision
-            for (player_id, (player, _, _)) in players_write.iter_mut() {
-                if *player_id != projectile.owner_id && player.is_alive {
-                    if point_in_circle(&projectile.position, &player.position, PLAYER_RADIUS) {
-                        // Hit detected!
-                        let old_health = player.health;
-                        player.take_damage(projectile.damage);
-
-                        hits.push((*player_id, projectile.id, old_health, player.health));
-
-                        // Check if player died
-                        if !player.is_alive {
-                            deaths.push(*player_id);
-                            // Award point to shooter
-                            if let Some((shooter, _, _)) = players_write.get_mut(&projectile.owner_id)
-                            {
-                                shooter.score += 1;
-                            }
+                        let players_read = players.read().await;
+                        for (_, (_, addr, _)) in players_read.iter() {
+                            Self::send_to_client_static(&status_message, *addr, &socket).await;
                         }
+                        drop(players_read);
 
-                        return false; // Remove projectile that hit player
+                        *last_tick.write().await = now;
+                    }
+                    return; // Don't send game state updates during waiting phase
+                }
+            }
+            GamePhase::Countdown => {
+                if player_count < min_players {
+                    println!("[LOBBY] Not enough players, canceling countdown");
+                    *game_phase.write().await = GamePhase::WaitingForPlayers;
+                    *countdown_start.write().await = None;
+
+                    let status_msg = ServerMessage::Error(format!(
+                        "LOBBY: Waiting for {} more players",
+                        min_players - player_count
+                    ));
+                    let players_read = players.read().await;
+                    for (_, (_, addr, _)) in players_read.iter() {
+                        Self::send_to_client_static(&status_msg, *addr, &socket).await;
+                    }
+                    drop(players_read);
+                    return; // Don't send game state updates
+                } else if let Some(start_time) = *countdown_start.read().await {
+                    let elapsed = now.duration_since(start_time);
+                    if elapsed >= countdown_duration {
+                        *game_phase.write().await = GamePhase::InProgress;
+                        current_phase = GamePhase::InProgress;
+
+                        let start_msg = ServerMessage::Error("Match STARTED".to_string());
+                        let players_read = players.read().await;
+                        for (_, (_, addr, _)) in players_read.iter() {
+                            Self::send_to_client_static(&start_msg, *addr, &socket).await;
+                        }
+                        drop(players_read);
+                        // Now fall through to send game state
+                    } else {
+                        // Send countdown updates every second
+                        let remaining = (countdown_duration - elapsed).as_secs() + 1;
+                        let last_update = *last_tick.read().await;
+
+                        if now.duration_since(last_update).as_secs() >= 1 {
+                            let countdown_msg = ServerMessage::Error(format!(
+                                "COUNTDOWN: Match starts in {} seconds!",
+                                remaining
+                            ));
+                            let players_read = players.read().await;
+                            for (_, (_, addr, _)) in players_read.iter() {
+                                Self::send_to_client_static(&countdown_msg, *addr, &socket).await;
+                            }
+                            drop(players_read);
+                            *last_tick.write().await = now;
+                        }
+                        return; // Don't send game state during countdown
                     }
                 }
             }
+            GamePhase::InProgress => {
+                // Check for winner
+                let players_read = players.read().await;
+                let alive_players: Vec<_> = players_read
+                    .values()
+                    .filter(|(player, _, _)| player.is_alive)
+                    .collect();
 
-            // Remove expired projectiles
-            !projectile.is_expired()
-        });
-
-        drop(maze_read);
-
-        // Send hit notifications
-        for (target_id, projectile_id, _old_health, new_health) in hits {
-            let hit_message = ServerMessage::ProjectileHit {
-                projectile_id,
-                target_player_id: target_id,
-                damage: PROJECTILE_DAMAGE,
-                new_health,
-            };
-            Self::broadcast_to_all_static(&hit_message, &players_write, &socket).await;
-        }
-
-        // Send death notifications and respawn
-        for dead_player_id in deaths {
-            let death_message = ServerMessage::PlayerDied {
-                player_id: dead_player_id,
-            };
-            Self::broadcast_to_all_static(&death_message, &players_write, &socket).await;
-
-            // Respawn player after 3 seconds (in a real game, you'd handle this more elegantly)
-            if let Some((player, _, _)) = players_write.get_mut(&dead_player_id) {
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                let maze = maze.read().await;
-                let spawn_pos = maze.get_random_spawn_point();
-                player.respawn(spawn_pos);
-                drop(maze);
+                if alive_players.len() <= 1 && player_count > 1 {
+                    if let Some((winner, _, _)) = alive_players.first() {
+                        let victory_msg = ServerMessage::Error(format!(
+                            "VICTORY: {} wins the Match!",
+                            winner.username
+                        ));
+                        for (_, (_, addr, _)) in players_read.iter() {
+                            Self::send_to_client_static(&victory_msg, *addr, &socket).await;
+                        }
+                    }
+                    *game_phase.write().await = GamePhase::GameOver;
+                }
+                drop(players_read);
+                // Fall through to send game state
+            }
+            GamePhase::GameOver => {
+                return; // Don't send updates during game over
             }
         }
 
-        let mut game_players = HashMap::new();
-        let mut addresses = Vec::new();
-
-        // Collect ALL players and their addresses
-        for (id, (player, addr, _)) in players_write.iter() {
-            game_players.insert(*id, player.clone());
-            addresses.push(*addr);
+        // ONLY send game state updates if in InProgress phase
+        if !matches!(current_phase, GamePhase::InProgress) {
+            return;
         }
 
-        let projectiles_clone = projectiles_write.clone();
+        // Update last tick time
+        *last_tick.write().await = now;
 
-        let game_state = GameState {
-            players: game_players,
-            projectiles: projectiles_clone,
-            level: 1,
-            timestamp: current_time_ms(),
-        };
+        // Send game state update
+        let players_read = players.read().await;
+        let current_player_count = players_read.len();
 
-        drop(players_write);
-        drop(projectiles_write);
+        if current_player_count > 0 {
+            let mut game_players = HashMap::new();
+            let mut addresses = Vec::new();
 
-        // BROADCAST TO ALL CLIENTS
-        let message = ServerMessage::GameStateUpdate(game_state);
-        for (i, addr) in addresses.iter().enumerate() {
-            Self::send_to_client_static(&message, *addr, &socket).await;
+            for (id, (player, addr, _)) in players_read.iter() {
+                game_players.insert(*id, player.clone());
+                addresses.push(*addr);
+            }
+
+            let game_state = GameState {
+                players: game_players,
+                projectiles: Vec::new(),
+                level: 1,
+                timestamp: current_time_ms(),
+            };
+
+            drop(players_read);
+
+            let message = ServerMessage::GameStateUpdate(game_state);
+            for addr in addresses {
+                Self::send_to_client_static(&message, addr, &socket).await;
+            }
         }
     }
 
     async fn cleanup_old_history(player_history: Arc<RwLock<HashMap<u32, Vec<PlayerSnapshot>>>>) {
         let mut history = player_history.write().await;
-        let cutoff_time = current_time_ms() - 2000; // Keep 2 seconds of history
+        let cutoff_time = current_time_ms() - 2000;
 
         for (_, snapshots) in history.iter_mut() {
             snapshots.retain(|s| s.timestamp > cutoff_time);
         }
-    }
-
-    async fn send_to_client(&self, message: &ServerMessage, addr: SocketAddr) {
-        Self::send_to_client_static(message, addr, &self.socket).await;
-    }
-
-    async fn broadcast_to_all(&self, message: &ServerMessage) {
-        let players = self.players.read().await;
-        Self::broadcast_to_all_static(message, &players, &self.socket).await;
     }
 
     async fn broadcast_to_all_static(
@@ -532,15 +699,6 @@ impl GameServer {
         }
     }
 
-    async fn broadcast_to_others(&self, message: &ServerMessage, exclude_player_id: u32) {
-        let players = self.players.read().await;
-        for (&player_id, (_, addr, _)) in players.iter() {
-            if player_id != exclude_player_id {
-                Self::send_to_client_static(message, *addr, &self.socket).await;
-            }
-        }
-    }
-
     async fn send_to_client_static(
         message: &ServerMessage,
         client_addr: SocketAddr,
@@ -548,27 +706,13 @@ impl GameServer {
     ) {
         match bincode::serialize(message) {
             Ok(data) => {
-                match message {
-                    ServerMessage::GameStateUpdate(state) => {
-                        println!(
-                            "[UDP] Sending GameState with {} players to {} (size: {} bytes)",
-                            state.players.len(),
-                            client_addr,
-                            data.len()
-                        );
-                        for (id, player) in &state.players {
-                            println!("[UDP]   Player {}: '{}'", id, player.username);
-                        }
-                    }
-                    _ => {}
-                }
-
                 match socket.send_to(&data, client_addr).await {
-                    Ok(bytes_sent) => {
-                        println!(
-                            "[UDP] Successfully sent {} bytes to {}",
-                            bytes_sent, client_addr
-                        );
+                    Ok(_bytes_sent) => {
+                        if matches!(message, ServerMessage::GameStateUpdate(_)) {
+                            // Only log game state updates occasionally to reduce spam
+                        } else {
+                            println!("[UDP] Sent to {}: {:?}", client_addr, message);
+                        }
                     }
                     Err(e) => {
                         println!("[UDP] FAILED to send to {}: {}", client_addr, e);
@@ -592,8 +736,11 @@ async fn main() -> Result<()> {
         .unwrap_or(DEFAULT_PORT);
 
     println!("Starting multiplayer FPS server on port {}", port);
-    println!("Set MAZE_DIFFICULTY environment variable to 'easy', 'medium', or 'hard'");
-    println!("Example: MAZE_DIFFICULTY=hard cargo run --bin multiplayer-fps-server");
+    println!("Game Mode: Last Player Standing Wins");
+    println!("Lobby System: Minimum 2 players, 10 second countdown");
+    println!("ONE HIT ELIMINATION - no respawns");
+    println!("Map: Random difficulty each server instance");
+    println!("Ready for players to join the Match!");
 
     let server = GameServer::new(port).await?;
     server.run().await

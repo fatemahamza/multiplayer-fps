@@ -53,12 +53,11 @@ impl GameClient {
         let start_time = std::time::Instant::now();
 
         while start_time.elapsed() < self.connection_timeout {
-            // Try to receive with a short timeout
             tokio::select! {
                 result = self.socket.recv(&mut buf) => {
                     match result {
                         Ok(size) => {
-                            if let Ok(ServerMessage::Connected { player_id }) =
+                            if let Ok(ServerMessage::Connected { player_id, maze_difficulty: _ }) =
                                 bincode::deserialize::<ServerMessage>(&buf[..size]) {
                                 self.player_id = Some(player_id);
                                 self.last_server_message = std::time::Instant::now();
@@ -253,7 +252,10 @@ impl GameClient {
                 println!("LEAVE: Player {} left the game", player_id);
             }
 
-            ServerMessage::Connected { player_id } => {
+            ServerMessage::Connected {
+                player_id,
+                maze_difficulty: _,
+            } => {
                 println!("CONNECTED: You are connected as player {}", player_id);
                 self.player_id = Some(player_id);
             }

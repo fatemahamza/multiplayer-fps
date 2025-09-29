@@ -1,5 +1,5 @@
 use macroquad::prelude::*;
-use multiplayer_fps_common::Player;
+use multiplayer_fps_common::{Maze, MazeDifficulty, Player, Position};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone)]
@@ -39,7 +39,11 @@ impl ShootingSystem {
         get_time() as f32 - self.last_shot_time > self.shot_cooldown
     }
 
-    pub fn try_shoot(&mut self, player: &PlayerSystem) -> Option<ShotResult> {
+    pub fn try_shoot(
+        &mut self,
+        player: &PlayerSystem,
+        maze_manager: &MazeManager,
+    ) -> Option<ShotResult> {
         if !self.can_shoot() {
             return None;
         }
@@ -51,7 +55,7 @@ impl ShootingSystem {
         let max_end_x = player.x + shot_direction.cos() * self.max_shot_distance;
         let max_end_y = player.y + shot_direction.sin() * self.max_shot_distance;
 
-        let hit_result = self.raycast((player.x, player.y), (max_end_x, max_end_y));
+        let hit_result = self.raycast((player.x, player.y), (max_end_x, max_end_y), maze_manager);
 
         let (hit_pos, hit_wall, distance) = match hit_result {
             Some(hit_point) => {
@@ -79,7 +83,12 @@ impl ShootingSystem {
         })
     }
 
-    fn raycast(&self, start: (f32, f32), end: (f32, f32)) -> Option<(f32, f32)> {
+    fn raycast(
+        &self,
+        start: (f32, f32),
+        end: (f32, f32),
+        maze_manager: &MazeManager,
+    ) -> Option<(f32, f32)> {
         let dx = end.0 - start.0;
         let dy = end.1 - start.1;
         let distance = (dx * dx + dy * dy).sqrt();
@@ -100,7 +109,7 @@ impl ShootingSystem {
             let grid_x = check_x as usize;
             let grid_y = check_y as usize;
 
-            if grid_x >= 25 || grid_y >= 25 || SimpleMaze::is_wall_static(grid_x, grid_y) {
+            if grid_x >= 25 || grid_y >= 25 || maze_manager.is_wall(grid_x, grid_y) {
                 return Some((check_x, check_y));
             }
         }
@@ -122,6 +131,8 @@ pub struct PlayerSystem {
     pub radius: f32,
     pub speed: f32,
     pub rot_speed: f32,
+    pub is_alive: bool,
+    pub health: i32,
 }
 
 impl PlayerSystem {
@@ -133,10 +144,16 @@ impl PlayerSystem {
             radius: 0.4,
             speed: 5.0,
             rot_speed: 3.0,
+            is_alive: true,
+            health: 100,
         }
     }
 
-    pub fn update(&mut self) {
+    pub fn update(&mut self, maze_manager: &MazeManager) {
+        if !self.is_alive {
+            return; // Can't move when dead
+        }
+
         let dt = get_frame_time();
         let old_x = self.x;
         let old_y = self.y;
@@ -167,12 +184,35 @@ impl PlayerSystem {
             self.angle += self.rot_speed * dt;
         }
 
-        let corrected_pos = self.check_collision_with_sliding((old_x, old_y), (new_x, new_y));
+        let corrected_pos =
+            self.check_collision_with_sliding((old_x, old_y), (new_x, new_y), maze_manager);
         self.x = corrected_pos.0;
         self.y = corrected_pos.1;
     }
 
-    fn check_collision_with_sliding(&self, old_pos: (f32, f32), new_pos: (f32, f32)) -> (f32, f32) {
+    pub fn take_damage(&mut self, damage: i32) {
+        self.health -= damage;
+        if self.health <= 0 {
+            self.health = 0;
+            self.is_alive = false;
+            println!("[PLAYER] You died!");
+        }
+    }
+
+    pub fn respawn(&mut self, spawn_pos: Position) {
+        self.x = spawn_pos.x;
+        self.y = spawn_pos.y;
+        self.health = 100;
+        self.is_alive = true;
+        println!("[PLAYER] Respawned at ({:.1}, {:.1})", self.x, self.y);
+    }
+
+    fn check_collision_with_sliding(
+        &self,
+        old_pos: (f32, f32),
+        new_pos: (f32, f32),
+        maze_manager: &MazeManager,
+    ) -> (f32, f32) {
         let min_grid_x = ((new_pos.0 - self.radius).floor() as i32).max(0) as usize;
         let max_grid_x = ((new_pos.0 + self.radius).ceil() as i32).min(24) as usize;
         let min_grid_y = ((new_pos.1 - self.radius).floor() as i32).max(0) as usize;
@@ -184,7 +224,7 @@ impl PlayerSystem {
 
         for grid_y in min_grid_y..=max_grid_y {
             for grid_x in min_grid_x..=max_grid_x {
-                if SimpleMaze::is_wall_static(grid_x, grid_y) {
+                if maze_manager.is_wall(grid_x, grid_y) {
                     let wall_min_x = grid_x as f32;
                     let wall_max_x = (grid_x + 1) as f32;
                     let wall_min_y = grid_y as f32;
@@ -225,8 +265,12 @@ impl PlayerSystem {
         }
 
         if any_collision {
-            let (slide_x, slide_y) =
-                self.calculate_sliding_movement(old_pos, (corrected_x, corrected_y), new_pos);
+            let (slide_x, slide_y) = self.calculate_sliding_movement(
+                old_pos,
+                (corrected_x, corrected_y),
+                new_pos,
+                maze_manager,
+            );
             corrected_x = slide_x;
             corrected_y = slide_y;
         }
@@ -239,21 +283,22 @@ impl PlayerSystem {
         old_pos: (f32, f32),
         corrected_pos: (f32, f32),
         intended_pos: (f32, f32),
+        maze_manager: &MazeManager,
     ) -> (f32, f32) {
         let x_only_pos = (intended_pos.0, old_pos.1);
-        if !self.has_collision(x_only_pos) {
+        if !self.has_collision(x_only_pos, maze_manager) {
             return x_only_pos;
         }
 
         let y_only_pos = (old_pos.0, intended_pos.1);
-        if !self.has_collision(y_only_pos) {
+        if !self.has_collision(y_only_pos, maze_manager) {
             return y_only_pos;
         }
 
         corrected_pos
     }
 
-    fn has_collision(&self, pos: (f32, f32)) -> bool {
+    fn has_collision(&self, pos: (f32, f32), maze_manager: &MazeManager) -> bool {
         let grid_x = pos.0 as usize;
         let grid_y = pos.1 as usize;
 
@@ -261,37 +306,89 @@ impl PlayerSystem {
             return true;
         }
 
-        SimpleMaze::is_wall_static(grid_x, grid_y)
+        maze_manager.is_wall(grid_x, grid_y)
     }
 }
 
-pub struct SimpleMaze;
+pub struct MazeManager {
+    pub current_maze: Maze,
+    pub difficulty: MazeDifficulty,
+}
 
-impl SimpleMaze {
-    pub fn is_wall_static(x: usize, y: usize) -> bool {
-        // Border walls
-        if x == 0 || x == 24 || y == 0 || y == 24 {
-            return true;
+impl MazeManager {
+    pub fn new() -> Self {
+        // Random difficulty selection for each game
+        let difficulties = [
+            MazeDifficulty::Easy,
+            MazeDifficulty::Medium,
+            MazeDifficulty::Hard,
+        ];
+        let random_index = (get_time() * 1000.0) as usize % 3;
+        let selected_difficulty = difficulties[random_index].clone();
+
+        let maze = Maze::generate(25, 25, selected_difficulty.clone());
+
+        println!(
+            "[MAZE] Generated random {:?} difficulty maze for this game!",
+            selected_difficulty
+        );
+
+        Self {
+            current_maze: maze,
+            difficulty: selected_difficulty,
         }
-
-        // Inner walls
-        if (x >= 5 && x < 20 && (y == 5 || y == 19)) || (y >= 5 && y < 20 && (x == 5 || x == 19)) {
-            return true;
-        }
-
-        // Specific wall blocks
-        if (x == 10 && y == 10)
-            || (x == 10 && y == 11)
-            || (x == 11 && y == 10)
-            || (x == 15 && y == 15)
-        {
-            return true;
-        }
-
-        false
     }
 
-    pub fn render_first_person_view(&self, player: &PlayerSystem, other_players: &HashMap<u32, Player>) {
+    pub fn new_with_difficulty(difficulty: MazeDifficulty) -> Self {
+        let maze = Maze::generate(25, 25, difficulty.clone());
+        println!("[MAZE] Using server's {:?} difficulty maze", difficulty);
+
+        Self {
+            current_maze: maze,
+            difficulty,
+        }
+    }
+
+    pub fn is_wall(&self, x: usize, y: usize) -> bool {
+        if x >= self.current_maze.width || y >= self.current_maze.height {
+            return true;
+        }
+        self.current_maze.walls[y][x]
+    }
+
+    pub fn is_valid_position(&self, pos: &Position) -> bool {
+        self.current_maze.is_valid_position(pos)
+    }
+
+    pub fn is_valid_position_with_radius(&self, pos: &Position, radius: f32) -> bool {
+        self.current_maze.is_valid_position_with_radius(pos, radius)
+    }
+
+    pub fn get_spawn_position(&self) -> Position {
+        self.current_maze.get_random_spawn_point()
+    }
+
+    pub fn get_difficulty_name(&self) -> &str {
+        match self.difficulty {
+            MazeDifficulty::Easy => "EASY",
+            MazeDifficulty::Medium => "MEDIUM",
+            MazeDifficulty::Hard => "HARD",
+        }
+    }
+
+    pub fn get_difficulty_color(&self) -> Color {
+        match self.difficulty {
+            MazeDifficulty::Easy => GREEN,
+            MazeDifficulty::Medium => ORANGE,
+            MazeDifficulty::Hard => RED,
+        }
+    }
+
+    pub fn render_first_person_view(
+        &self,
+        player: &PlayerSystem,
+        other_players: &HashMap<u32, Player>,
+    ) {
         let fov = std::f32::consts::PI / 2.0;
         let num_rays = (screen_width() / 2.0) as i32;
         let ray_angle_step = fov / num_rays as f32;
@@ -348,7 +445,7 @@ impl SimpleMaze {
             let grid_x = x as usize;
             let grid_y = y as usize;
 
-            if grid_x >= 25 || grid_y >= 25 || Self::is_wall_static(grid_x, grid_y) {
+            if grid_x >= 25 || grid_y >= 25 || self.is_wall(grid_x, grid_y) {
                 if (x as i32) != (prev_x as i32) {
                     wall_type = WallType::Vertical;
                 } else {
@@ -376,19 +473,22 @@ impl SimpleMaze {
         fov: f32,
     ) {
         for (_, other_player) in other_players {
+            // Only render alive players
+            if !other_player.is_alive {
+                continue;
+            }
+
             let dx = other_player.position.x - player.x;
             let dy = other_player.position.y - player.y;
             let distance = (dx * dx + dy * dy).sqrt();
 
             if distance > 15.0 {
-                continue; // Too far away
+                continue;
             }
 
-            // Calculate angle relative to player's view
             let angle_to_player = dy.atan2(dx);
             let relative_angle = angle_to_player - player.angle;
 
-            // Normalize angle to [-PI, PI]
             let mut normalized_angle = relative_angle;
             while normalized_angle > std::f32::consts::PI {
                 normalized_angle -= 2.0 * std::f32::consts::PI;
@@ -397,21 +497,14 @@ impl SimpleMaze {
                 normalized_angle += 2.0 * std::f32::consts::PI;
             }
 
-            // Check if player is within field of view
             if normalized_angle.abs() <= fov / 2.0 {
-                // Calculate screen position
                 let screen_x = (normalized_angle / fov + 0.5) * screen_width();
                 let screen_y = screen_height() / 2.0;
-
-                // Calculate size based on distance
                 let sprite_size = (50.0 / distance).min(150.0).max(35.0);
-
-                // Calculate brightness
                 let brightness = (1.0 - (distance / 15.0)).max(0.3);
                 let red_value = (brightness * 255.0) as u8;
                 let color = Color::from_rgba(red_value, 0, 0, 255);
 
-                // Draw the player as a circle
                 draw_circle(screen_x, screen_y, sprite_size, color);
             }
         }
@@ -430,9 +523,13 @@ impl SimpleMaze {
             WallType::Horizontal => base_brightness * 0.8,
         };
 
-        let green_value = (brightness * 255.0) as u8;
-        let color = Color::from_rgba(0, green_value, 0, 255);
+        let (r, g, b) = match self.difficulty {
+            MazeDifficulty::Easy => (0, (brightness * 255.0) as u8, 0),
+            MazeDifficulty::Medium => ((brightness * 255.0) as u8, (brightness * 165.0) as u8, 0),
+            MazeDifficulty::Hard => ((brightness * 139.0) as u8, 0, (brightness * 139.0) as u8),
+        };
 
+        let color = Color::from_rgba(r, g, b, 255);
         draw_rectangle(screen_x, wall_top, column_width, wall_height, color);
     }
 }
@@ -449,12 +546,13 @@ enum WallType {
     Horizontal,
 }
 
-// Main systems container
 pub struct Systems {
     pub player: PlayerSystem,
     pub shooting: ShootingSystem,
-    pub maze: SimpleMaze,
+    pub maze: MazeManager,
     pub other_players: HashMap<u32, Player>,
+    pub game_over: bool,
+    pub winner: Option<String>,
 }
 
 impl Systems {
@@ -462,25 +560,26 @@ impl Systems {
         Self {
             player: PlayerSystem::new(),
             shooting: ShootingSystem::new(),
-            maze: SimpleMaze,
+            maze: MazeManager::new(),
             other_players: HashMap::new(),
+            game_over: false,
+            winner: None,
         }
     }
 
-    pub fn update(&mut self) {
-        self.player.update();
-
-        // Handle shooting input
-        if is_mouse_button_pressed(MouseButton::Left) || is_key_pressed(KeyCode::Space) {
-            if let Some(shot_result) = self.shooting.try_shoot(&self.player) {
-                println!("Shot fired! Distance: {:.1}", shot_result.distance);
-            }
-        }
-
+    pub fn update(&mut self) -> bool {
+        self.player.update(&self.maze);
         self.shooting.update();
+        false
     }
 
     pub fn render_first_person_view(&self) {
-        self.maze.render_first_person_view(&self.player, &self.other_players);
+        self.maze
+            .render_first_person_view(&self.player, &self.other_players);
+    }
+
+    pub fn set_game_over(&mut self, winner_name: String) {
+        self.game_over = true;
+        self.winner = Some(winner_name);
     }
 }

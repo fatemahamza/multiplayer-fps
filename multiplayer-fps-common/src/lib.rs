@@ -19,20 +19,20 @@ impl Position {
     pub fn new(x: f32, y: f32) -> Self {
         Self { x, y }
     }
-    
+
     pub fn distance_to(&self, other: &Position) -> f32 {
         let dx = self.x - other.x;
         let dy = self.y - other.y;
         (dx * dx + dy * dy).sqrt()
     }
-    
+
     pub fn add(&self, other: &Position) -> Position {
         Position {
             x: self.x + other.x,
             y: self.y + other.y,
         }
     }
-    
+
     pub fn multiply(&self, scalar: f32) -> Position {
         Position {
             x: self.x * scalar,
@@ -43,15 +43,17 @@ impl Position {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ClientMessage {
-    Connect { username: String },
-    Move { 
-        position: Position, 
-        angle: f32, 
+    Connect {
+        username: String,
+    },
+    Move {
+        position: Position,
+        angle: f32,
         timestamp: u64, // For lag compensation
         sequence: u32,  // For packet ordering
     },
-    Shoot { 
-        direction: f32, 
+    Shoot {
+        direction: f32,
         timestamp: u64,
         sequence: u32,
     },
@@ -60,17 +62,26 @@ pub enum ClientMessage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ServerMessage {
-    Connected { player_id: u32 },
+    Connected {
+        player_id: u32,
+        maze_difficulty: MazeDifficulty, // Add this
+    },
     GameStateUpdate(GameState),
-    PlayerJoined { player: Player },
-    PlayerLeft { player_id: u32 },
-    ProjectileHit { 
-        projectile_id: u32, 
-        target_player_id: u32, 
+    PlayerJoined {
+        player: Player,
+    },
+    PlayerLeft {
+        player_id: u32,
+    },
+    ProjectileHit {
+        projectile_id: u32,
+        target_player_id: u32,
         damage: i32,
         new_health: i32,
     },
-    PlayerDied { player_id: u32 },
+    PlayerDied {
+        player_id: u32,
+    },
     Error(String),
 }
 
@@ -107,14 +118,14 @@ impl Player {
             last_update: current_time_ms(),
         }
     }
-    
+
     pub fn take_damage(&mut self, damage: i32) {
         self.health = (self.health - damage).max(0);
         if self.health <= 0 {
             self.is_alive = false;
         }
     }
-    
+
     pub fn respawn(&mut self, spawn_pos: Position) {
         self.position = spawn_pos;
         self.health = MAX_HEALTH;
@@ -138,7 +149,7 @@ impl Projectile {
             x: direction.cos() * PROJECTILE_SPEED,
             y: direction.sin() * PROJECTILE_SPEED,
         };
-        
+
         Self {
             id,
             position: start_pos,
@@ -148,12 +159,12 @@ impl Projectile {
             damage: PROJECTILE_DAMAGE,
         }
     }
-    
+
     pub fn update(&mut self, dt: f32) {
         self.position.x += self.velocity.x * dt;
         self.position.y += self.velocity.y * dt;
     }
-    
+
     pub fn is_expired(&self) -> bool {
         current_time_ms() - self.created_at > PROJECTILE_LIFETIME_MS
     }
@@ -179,27 +190,38 @@ impl Maze {
     pub fn new(width: usize, height: usize) -> Self {
         Self::generate(width, height, MazeDifficulty::Easy)
     }
-    
+
     pub fn generate(width: usize, height: usize, difficulty: MazeDifficulty) -> Self {
         let mut walls = vec![vec![false; width]; height];
         let mut spawn_points = Vec::new();
-        
+
         match difficulty {
             MazeDifficulty::Easy => {
                 Self::generate_easy_maze(&mut walls, &mut spawn_points, width, height);
-            },
+            }
             MazeDifficulty::Medium => {
                 Self::generate_medium_maze(&mut walls, &mut spawn_points, width, height);
-            },
+            }
             MazeDifficulty::Hard => {
                 Self::generate_hard_maze(&mut walls, &mut spawn_points, width, height);
-            },
+            }
         }
-        
-        Self { width, height, walls, spawn_points, difficulty }
+
+        Self {
+            width,
+            height,
+            walls,
+            spawn_points,
+            difficulty,
+        }
     }
-    
-    fn generate_easy_maze(walls: &mut Vec<Vec<bool>>, spawn_points: &mut Vec<Position>, width: usize, height: usize) {
+
+    fn generate_easy_maze(
+        walls: &mut Vec<Vec<bool>>,
+        spawn_points: &mut Vec<Position>,
+        width: usize,
+        height: usize,
+    ) {
         // Create border walls
         for x in 0..width {
             walls[0][x] = true;
@@ -209,19 +231,25 @@ impl Maze {
             walls[y][0] = true;
             walls[y][width - 1] = true;
         }
-        
+
         // Add some scattered walls for cover
         let wall_positions = [
-            (5, 5), (15, 5), (5, 15), (15, 15),
-            (10, 3), (10, 17), (3, 10), (17, 10),
+            (5, 5),
+            (15, 5),
+            (5, 15),
+            (15, 15),
+            (10, 3),
+            (10, 17),
+            (3, 10),
+            (17, 10),
         ];
-        
+
         for &(x, y) in &wall_positions {
             if x < width && y < height {
                 walls[y][x] = true;
             }
         }
-        
+
         // Corner spawns
         spawn_points.extend([
             Position::new(2.0, 2.0),
@@ -230,8 +258,13 @@ impl Maze {
             Position::new((width - 3) as f32, (height - 3) as f32),
         ]);
     }
-    
-    fn generate_medium_maze(walls: &mut Vec<Vec<bool>>, spawn_points: &mut Vec<Position>, width: usize, height: usize) {
+
+    fn generate_medium_maze(
+        walls: &mut Vec<Vec<bool>>,
+        spawn_points: &mut Vec<Position>,
+        width: usize,
+        height: usize,
+    ) {
         // Create border
         for x in 0..width {
             walls[0][x] = true;
@@ -241,7 +274,7 @@ impl Maze {
             walls[y][0] = true;
             walls[y][width - 1] = true;
         }
-        
+
         // Create rooms with corridors
         for y in (3..height - 3).step_by(4) {
             for x in (3..width - 3).step_by(6) {
@@ -255,14 +288,14 @@ impl Maze {
                 }
             }
         }
-        
+
         // Add center obstacles
         let center_x = width / 2;
         let center_y = height / 2;
         walls[center_y][center_x] = true;
         walls[center_y][center_x + 1] = true;
         walls[center_y + 1][center_x] = true;
-        
+
         // Strategic spawn points
         spawn_points.extend([
             Position::new(2.0, 2.0),
@@ -273,8 +306,13 @@ impl Maze {
             Position::new(2.0, (height / 2) as f32),
         ]);
     }
-    
-    fn generate_hard_maze(walls: &mut Vec<Vec<bool>>, spawn_points: &mut Vec<Position>, width: usize, height: usize) {
+
+    fn generate_hard_maze(
+        walls: &mut Vec<Vec<bool>>,
+        spawn_points: &mut Vec<Position>,
+        width: usize,
+        height: usize,
+    ) {
         // Create border
         for x in 0..width {
             walls[0][x] = true;
@@ -284,7 +322,7 @@ impl Maze {
             walls[y][0] = true;
             walls[y][width - 1] = true;
         }
-        
+
         // Create complex maze structure
         for y in 2..height - 2 {
             for x in 2..width - 2 {
@@ -297,20 +335,20 @@ impl Maze {
                 }
             }
         }
-        
+
         // Ensure paths exist by clearing strategic corridors
         for y in (4..height - 4).step_by(6) {
             for x in 2..width - 2 {
                 walls[y][x] = false;
             }
         }
-        
+
         for x in (4..width - 4).step_by(6) {
             for y in 2..height - 2 {
                 walls[y][x] = false;
             }
         }
-        
+
         // Limited spawn points in hard mode
         spawn_points.extend([
             Position::new(2.0, 2.0),
@@ -319,18 +357,18 @@ impl Maze {
             Position::new((width / 2) as f32 + 3.0, (height / 2) as f32),
         ]);
     }
-    
+
     pub fn is_valid_position(&self, pos: &Position) -> bool {
         let x = pos.x as usize;
         let y = pos.y as usize;
-        
+
         if x >= self.width || y >= self.height {
             return false;
         }
-        
+
         !self.walls[y][x]
     }
-    
+
     pub fn is_valid_position_with_radius(&self, pos: &Position, radius: f32) -> bool {
         // Check if a circular entity at position with given radius would collide
         let steps = 8; // Check 8 points around the circle
@@ -346,7 +384,7 @@ impl Maze {
         }
         true
     }
-    
+
     pub fn get_random_spawn_point(&self) -> Position {
         if self.spawn_points.is_empty() {
             Position::new(1.0, 1.0)
@@ -367,7 +405,12 @@ pub fn current_time_ms() -> u64 {
 }
 
 // Collision detection utilities
-pub fn circle_intersects_circle(pos1: &Position, radius1: f32, pos2: &Position, radius2: f32) -> bool {
+pub fn circle_intersects_circle(
+    pos1: &Position,
+    radius1: f32,
+    pos2: &Position,
+    radius2: f32,
+) -> bool {
     pos1.distance_to(pos2) < (radius1 + radius2)
 }
 
