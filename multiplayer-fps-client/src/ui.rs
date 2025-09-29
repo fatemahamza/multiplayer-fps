@@ -23,15 +23,6 @@ impl UI {
             GREEN,
         );
 
-        // Subtitle
-        draw_text(
-            "Last Player Standing Wins!",
-            center_x - 100.0,
-            center_y - 110.0,
-            16.0,
-            ORANGE,
-        );
-
         // Username input
         let username_y = center_y - 40.0;
         draw_text("Username:", center_x - 200.0, username_y, 20.0, WHITE);
