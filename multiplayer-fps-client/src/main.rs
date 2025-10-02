@@ -57,7 +57,7 @@ impl GameClient {
                 result = self.socket.recv(&mut buf) => {
                     match result {
                         Ok(size) => {
-                            if let Ok(ServerMessage::Connected { player_id, maze_difficulty: _ }) =
+                            if let Ok(ServerMessage::Connected { player_id, maze: _ }) =
                                 bincode::deserialize::<ServerMessage>(&buf[..size]) {
                                 self.player_id = Some(player_id);
                                 self.last_server_message = std::time::Instant::now();
@@ -254,7 +254,7 @@ impl GameClient {
 
             ServerMessage::Connected {
                 player_id,
-                maze_difficulty: _,
+                maze: _,
             } => {
                 println!("CONNECTED: You are connected as player {}", player_id);
                 self.player_id = Some(player_id);

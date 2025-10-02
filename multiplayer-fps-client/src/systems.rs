@@ -349,6 +349,15 @@ impl MazeManager {
         }
     }
 
+    pub fn new_with_maze(maze: Maze) -> Self {
+        println!("[MAZE] Using exact maze from server with {:?} difficulty", maze.difficulty);
+
+        Self {
+            difficulty: maze.difficulty.clone(),
+            current_maze: maze,
+        }
+    }
+
     pub fn is_wall(&self, x: usize, y: usize) -> bool {
         if x >= self.current_maze.width || y >= self.current_maze.height {
             return true;

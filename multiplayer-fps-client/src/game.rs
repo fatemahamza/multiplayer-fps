@@ -107,16 +107,15 @@ impl Game {
                                 }
                                 ServerMessage::Connected {
                                     player_id,
-                                    maze_difficulty,
+                                    maze,
                                 } => {
                                     self.my_player_id = Some(player_id);
                                     println!(
                                         "[LOBBY] Assigned player ID: {} with {:?} difficulty",
-                                        player_id, maze_difficulty
+                                        player_id, maze.difficulty
                                     );
 
-                                    systems.maze =
-                                        MazeManager::new_with_difficulty(maze_difficulty);
+                                    systems.maze = MazeManager::new_with_maze(maze);
                                 }
                                 ServerMessage::PlayerJoined { player } => {
                                     println!(
@@ -245,7 +244,7 @@ impl Game {
 
                                 ServerMessage::Connected {
                                     player_id,
-                                    maze_difficulty: _,
+                                    maze: _,
                                 } => {
                                     println!("[NETWORK] Connected as player {}", player_id);
                                     self.my_player_id = Some(player_id);
@@ -554,7 +553,7 @@ impl NetworkClient {
 
         if let Ok(ServerMessage::Connected {
             player_id,
-            maze_difficulty: _,
+            maze: _,
         }) = bincode::deserialize::<ServerMessage>(&buf[..size])
         {
             println!("[NETWORK] Connected successfully as player {}", player_id);

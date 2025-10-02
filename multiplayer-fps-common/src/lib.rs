@@ -64,7 +64,7 @@ pub enum ClientMessage {
 pub enum ServerMessage {
     Connected {
         player_id: u32,
-        maze_difficulty: MazeDifficulty, // Add this
+        maze: Maze,
     },
     GameStateUpdate(GameState),
     PlayerJoined {

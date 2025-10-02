@@ -190,15 +190,15 @@ impl GameServer {
                     username, player_count, 2, current_phase
                 );
 
-                let maze_difficulty = {
+                let maze_data = {
                     let maze_read = maze.read().await;
-                    maze_read.difficulty.clone()
+                    maze_read.clone()
                 };
 
                 // Send immediate confirmation to the new player
                 let confirmation = ServerMessage::Connected {
                     player_id,
-                    maze_difficulty,
+                    maze: maze_data,
                 };
                 for attempt in 1..=3 {
                     GameServer::send_to_client_static(&confirmation, client_addr, &socket).await;
