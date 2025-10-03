@@ -252,10 +252,7 @@ impl GameClient {
                 println!("LEAVE: Player {} left the game", player_id);
             }
 
-            ServerMessage::Connected {
-                player_id,
-                maze: _,
-            } => {
+            ServerMessage::Connected { player_id, maze: _ } => {
                 println!("CONNECTED: You are connected as player {}", player_id);
                 self.player_id = Some(player_id);
             }
@@ -286,7 +283,9 @@ impl GameClient {
                     println!("DEATH: Player {} was eliminated", player_id);
                 }
             }
-
+            ServerMessage::Info(info) => {
+                println!("Info: Server info: {}", info);
+            }
             ServerMessage::Error(err) => {
                 println!("ERROR: Server error: {}", err);
             }

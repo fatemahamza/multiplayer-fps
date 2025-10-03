@@ -88,7 +88,7 @@ impl Game {
                         let messages = client.try_receive_messages();
                         for message in messages {
                             match message {
-                                ServerMessage::Error(msg) => {
+                                ServerMessage::Info(msg) => {
                                     if msg.starts_with("LOBBY:") {
                                         self.lobby_message = msg.clone();
                                         println!("[LOBBY] {}", msg);
@@ -105,10 +105,7 @@ impl Game {
                                         println!("[LOBBY] Server message: {}", msg);
                                     }
                                 }
-                                ServerMessage::Connected {
-                                    player_id,
-                                    maze,
-                                } => {
+                                ServerMessage::Connected { player_id, maze } => {
                                     self.my_player_id = Some(player_id);
                                     println!(
                                         "[LOBBY] Assigned player ID: {} with {:?} difficulty",
@@ -155,7 +152,7 @@ impl Game {
                         let messages = client.try_receive_messages();
                         for message in messages {
                             match message {
-                                ServerMessage::Error(msg) => {
+                                ServerMessage::Info(msg) => {
                                     if msg.starts_with("COUNTDOWN:") {
                                         if let Some(seconds_str) = msg.split_whitespace().nth(4) {
                                             if let Ok(seconds) = seconds_str.parse::<u64>() {
@@ -223,6 +220,22 @@ impl Game {
                                     self.total_players = game_state.players.len();
                                     self.alive_players = alive_count;
 
+                                    // LOCAL VICTORY CHECK - Don't rely only on server message
+                                    if alive_count == 1 && game_state.players.len() > 1 {
+                                        for (_, player) in &game_state.players {
+                                            if player.is_alive {
+                                                println!(
+                                                    "[CLIENT] Victory detected locally! Winner: {}",
+                                                    player.username
+                                                );
+                                                self.winner_name = Some(player.username.clone());
+                                                self.game_over_time = Some(get_time());
+                                                self.state = GameState::GameOver;
+                                                break;
+                                            }
+                                        }
+                                    }
+
                                     if self.my_player_id.is_none() {
                                         self.my_player_id = client.player_id;
                                     }
@@ -242,10 +255,7 @@ impl Game {
                                     }
                                 }
 
-                                ServerMessage::Connected {
-                                    player_id,
-                                    maze: _,
-                                } => {
+                                ServerMessage::Connected { player_id, maze: _ } => {
                                     println!("[NETWORK] Connected as player {}", player_id);
                                     self.my_player_id = Some(player_id);
                                 }
@@ -303,7 +313,7 @@ impl Game {
                                     );
                                 }
 
-                                ServerMessage::Error(msg) => {
+                                ServerMessage::Info(msg) => {
                                     if msg.starts_with("VICTORY:") {
                                         if let Some(winner_part) = msg.strip_prefix("VICTORY: ") {
                                             if let Some(winner_name) =
@@ -551,10 +561,8 @@ impl NetworkClient {
         let (size, _) = socket.recv_from(&mut buf)?;
         socket.set_nonblocking(true)?;
 
-        if let Ok(ServerMessage::Connected {
-            player_id,
-            maze: _,
-        }) = bincode::deserialize::<ServerMessage>(&buf[..size])
+        if let Ok(ServerMessage::Connected { player_id, maze: _ }) =
+            bincode::deserialize::<ServerMessage>(&buf[..size])
         {
             println!("[NETWORK] Connected successfully as player {}", player_id);
             Ok(Self {

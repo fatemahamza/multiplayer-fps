@@ -83,6 +83,7 @@ pub enum ServerMessage {
         player_id: u32,
     },
     Error(String),
+    Info(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -227,7 +227,7 @@ impl GameServer {
                     GamePhase::GameOver => "LOBBY: Game ended, waiting for new Match".to_string(),
                 };
 
-                let status_msg = ServerMessage::Error(lobby_message);
+                let status_msg = ServerMessage::Info(lobby_message);
                 GameServer::send_to_client_static(&status_msg, client_addr, &socket).await;
 
                 // Broadcast player joined message to other players
@@ -393,7 +393,7 @@ impl GameServer {
 
                                 *game_phase.write().await = GamePhase::GameOver;
 
-                                let victory_msg = ServerMessage::Error(format!(
+                                let victory_msg = ServerMessage::Info(format!(
                                     "VICTORY: {} wins the Match!",
                                     winner.username
                                 ));
@@ -406,9 +406,10 @@ impl GameServer {
                             } else if alive_players.is_empty() {
                                 *game_phase.write().await = GamePhase::GameOver;
 
-                                let draw_msg = ServerMessage::Error(
+                                let draw_msg = ServerMessage::Info(
                                     "DRAW: All players eliminated!".to_string(),
                                 );
+
                                 Self::broadcast_to_all_static(&draw_msg, &players_write, &socket)
                                     .await;
                             }
@@ -535,7 +536,7 @@ impl GameServer {
 
                     // Broadcast countdown start
                     let status_msg =
-                        ServerMessage::Error("COUNTDOWN: Match starts in 10 seconds!".to_string());
+                        ServerMessage::Info("COUNTDOWN: Match starts in 10 seconds!".to_string());
                     let players_read = players.read().await;
                     for (_, (_, addr, _)) in players_read.iter() {
                         Self::send_to_client_static(&status_msg, *addr, &socket).await;
@@ -549,7 +550,7 @@ impl GameServer {
                             "LOBBY: Waiting for {} more players to start",
                             min_players - player_count
                         );
-                        let status_message = ServerMessage::Error(lobby_msg);
+                        let status_message = ServerMessage::Info(lobby_msg);
 
                         let players_read = players.read().await;
                         for (_, (_, addr, _)) in players_read.iter() {
@@ -568,7 +569,7 @@ impl GameServer {
                     *game_phase.write().await = GamePhase::WaitingForPlayers;
                     *countdown_start.write().await = None;
 
-                    let status_msg = ServerMessage::Error(format!(
+                    let status_msg = ServerMessage::Info(format!(
                         "LOBBY: Waiting for {} more players",
                         min_players - player_count
                     ));
@@ -584,7 +585,7 @@ impl GameServer {
                         *game_phase.write().await = GamePhase::InProgress;
                         current_phase = GamePhase::InProgress;
 
-                        let start_msg = ServerMessage::Error("Match STARTED".to_string());
+                        let start_msg = ServerMessage::Info("Match STARTED".to_string());
                         let players_read = players.read().await;
                         for (_, (_, addr, _)) in players_read.iter() {
                             Self::send_to_client_static(&start_msg, *addr, &socket).await;
@@ -597,7 +598,7 @@ impl GameServer {
                         let last_update = *last_tick.read().await;
 
                         if now.duration_since(last_update).as_secs() >= 1 {
-                            let countdown_msg = ServerMessage::Error(format!(
+                            let countdown_msg = ServerMessage::Info(format!(
                                 "COUNTDOWN: Match starts in {} seconds!",
                                 remaining
                             ));
@@ -622,7 +623,7 @@ impl GameServer {
 
                 if alive_players.len() <= 1 && player_count > 1 {
                     if let Some((winner, _, _)) = alive_players.first() {
-                        let victory_msg = ServerMessage::Error(format!(
+                        let victory_msg = ServerMessage::Info(format!(
                             "VICTORY: {} wins the Match!",
                             winner.username
                         ));
