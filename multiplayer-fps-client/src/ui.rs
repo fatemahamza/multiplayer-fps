@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+
 use crate::game::{ConnectionStatus, Game, GameState};
 use crate::systems::{ShootingSystem, Systems};
 use macroquad::prelude::*;
@@ -470,6 +472,17 @@ impl UI {
             let guard = game.connection_status.lock().unwrap();
             guard.clone()
         };
+
+        if let Some(start_time) = game.connect_start_time {
+            let elapsed = get_time() - start_time;
+            draw_text(
+                &format!("Connecting... {:.1}s", elapsed),
+                center_x - 80.0,
+                center_y - 40.0,
+                20.0,
+                TEXT_PRIMARY,
+            );
+        }
 
         // Connection card
         let card_w = 450.0;
@@ -1113,6 +1126,14 @@ impl UI {
                     game.server_ip.clone()
                 };
 
+                // Validate IP format before attempting connection
+                if let Err(_) = format!("{}:{}", server_ip, DEFAULT_PORT).parse::<SocketAddr>() {
+                    println!("[ERROR] Invalid IP address format: {}", server_ip);
+                    *game.connection_status.lock().unwrap() =
+                        ConnectionStatus::Failed("Invalid IP address format".to_string());
+                    return;
+                }
+
                 let username = game.username.clone();
                 let status_clone = game.connection_status.clone();
                 let client_storage = game.network_client.clone();
@@ -1126,8 +1147,15 @@ impl UI {
                                 *status_clone.lock().unwrap() = ConnectionStatus::Connected;
                             }
                             Err(e) => {
-                                *status_clone.lock().unwrap() =
-                                    ConnectionStatus::Failed(e.to_string());
+                                println!("[ERROR] Connection failed: {}", e);
+                                let error_msg = if e.to_string().contains("No route to host") {
+                                    format!("Cannot reach server - check IP address")
+                                } else if e.to_string().contains("Connection refused") {
+                                    format!("Server not running on that address")
+                                } else {
+                                    e.to_string()
+                                };
+                                *status_clone.lock().unwrap() = ConnectionStatus::Failed(error_msg);
                             }
                         }
                     });

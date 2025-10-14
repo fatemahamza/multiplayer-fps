@@ -541,39 +541,94 @@ impl NetworkClient {
             server_addr
         );
 
-        let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
-        socket.set_nonblocking(true)?;
+        let socket = if let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") {
+            sock
+        } else if let Ok(sock) = std::net::UdpSocket::bind("127.0.0.1:0") {
+            println!("[NETWORK] Fallback: bound to 127.0.0.1");
+            sock
+        } else {
+            let sock = std::net::UdpSocket::bind("[::]:0")
+                .or_else(|_| std::net::UdpSocket::bind("0.0.0.0:0"))?;
+            println!("[NETWORK] Fallback: bound to IPv6/IPv4");
+            sock
+        };
+
+        socket.set_read_timeout(Some(std::time::Duration::from_millis(500)))?;
         let socket = Arc::new(socket);
+
+        println!("[NETWORK] Local socket bound to: {:?}", socket.local_addr());
 
         let message = ClientMessage::Connect {
             username: username.clone(),
         };
         let data = bincode::serialize(&message)?;
 
-        println!("[NETWORK] Sending connection request...");
-        socket.send_to(&data, server_addr)?;
+        println!("[NETWORK] Attempting connection with retries...");
 
-        let mut buf = [0u8; 1024];
-        println!("[NETWORK] Waiting for server response...");
+        // Retry connection up to 10 times
+        for attempt in 1..=10 {
+            println!("[NETWORK] Connection attempt {}/10", attempt);
 
-        // Block until we get a response
-        socket.set_nonblocking(false)?;
-        let (size, _) = socket.recv_from(&mut buf)?;
-        socket.set_nonblocking(true)?;
+            // Send connection request
+            match socket.send_to(&data, server_addr) {
+                Ok(_) => println!("[NETWORK] Sent connection request"),
+                Err(e) => {
+                    println!(
+                        "[NETWORK] Failed to send: {} (error code: {})",
+                        e,
+                        e.raw_os_error().unwrap_or(0)
+                    );
+                    if e.raw_os_error() == Some(65) {
+                        println!("[NETWORK] Error 65: No route to host - check server IP and network connection");
+                        return Err(anyhow::anyhow!(
+                            "No route to host - verify server IP address"
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    continue;
+                }
+            }
 
-        if let Ok(ServerMessage::Connected { player_id, maze: _ }) =
-            bincode::deserialize::<ServerMessage>(&buf[..size])
-        {
-            println!("[NETWORK] Connected successfully as player {}", player_id);
-            Ok(Self {
-                socket,
-                server_addr,
-                player_id: Some(player_id),
-            })
-        } else {
-            println!("[NETWORK] Failed to connect - invalid response from server");
-            Err(anyhow::anyhow!("Failed to connect"))
+            // Wait for response with timeout
+            let mut buf = [0u8; 1024];
+            match socket.recv_from(&mut buf) {
+                Ok((size, _)) => {
+                    if let Ok(ServerMessage::Connected { player_id, maze: _ }) =
+                        bincode::deserialize::<ServerMessage>(&buf[..size])
+                    {
+                        println!("[NETWORK] Connected successfully as player {}", player_id);
+                        socket.set_nonblocking(true)?;
+                        return Ok(Self {
+                            socket,
+                            server_addr,
+                            player_id: Some(player_id),
+                        });
+                    }
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    println!("[NETWORK] Attempt {} timed out, retrying...", attempt);
+                    continue;
+                }
+                Err(e) => {
+                    println!(
+                        "[NETWORK] Error on attempt {}: {} (code: {})",
+                        attempt,
+                        e,
+                        e.raw_os_error().unwrap_or(0)
+                    );
+                }
+            }
+
+            std::thread::sleep(std::time::Duration::from_millis(200));
         }
+
+        println!("[NETWORK] Failed to connect after all attempts");
+        Err(anyhow::anyhow!(
+            "Failed to connect to server after 10 attempts"
+        ))
     }
 
     pub async fn send_position(&self, position: Position, angle: f32) -> Result<(), anyhow::Error> {
@@ -624,16 +679,23 @@ impl NetworkClient {
         let mut buf = [0u8; 1024];
         let mut messages = Vec::new();
 
-        match self.socket.recv_from(&mut buf) {
-            Ok((size, _)) => {
-                if let Ok(message) = bincode::deserialize::<ServerMessage>(&buf[..size]) {
-                    messages.push(message);
+        // Keep reading until no more messages available
+        loop {
+            match self.socket.recv_from(&mut buf) {
+                Ok((size, _)) => {
+                    if let Ok(message) = bincode::deserialize::<ServerMessage>(&buf[..size]) {
+                        messages.push(message);
+                    }
                 }
-            }
-            Err(e) => {
-                use std::io::ErrorKind;
-                if e.kind() != ErrorKind::WouldBlock {
-                    println!("[UDP] Unexpected error: {}", e);
+                Err(e) => {
+                    use std::io::ErrorKind;
+                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut {
+                        // No more messages available
+                        break;
+                    } else {
+                        println!("[UDP] Unexpected error: {}", e);
+                        break;
+                    }
                 }
             }
         }
@@ -656,4 +718,31 @@ pub async fn establish_real_connection(
 
     println!("[CONNECTION] Connection established successfully");
     Ok(client)
+}
+
+// Add to game.rs
+pub async fn test_connection(server_ip: String) -> Result<bool, Box<dyn std::error::Error>> {
+    let server_addr: SocketAddr = format!("{}:{}", server_ip, DEFAULT_PORT).parse()?;
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    socket.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+
+    // Send a simple ping
+    let test_message = ClientMessage::Connect {
+        username: "TEST_CONNECTION".to_string(),
+    };
+    let data = bincode::serialize(&test_message)?;
+
+    socket.send_to(&data, server_addr)?;
+
+    let mut buf = [0u8; 1024];
+    match socket.recv_from(&mut buf) {
+        Ok(_) => {
+            println!("[TEST] Server is reachable!");
+            Ok(true)
+        }
+        Err(e) => {
+            println!("[TEST] Server not reachable: {}", e);
+            Ok(false)
+        }
+    }
 }

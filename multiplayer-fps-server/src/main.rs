@@ -200,11 +200,9 @@ impl GameServer {
                     player_id,
                     maze: maze_data,
                 };
-                for attempt in 1..=3 {
+                for attempt in 1..=10 {
                     GameServer::send_to_client_static(&confirmation, client_addr, &socket).await;
-                    if attempt < 3 {
-                        tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-                    }
+                    tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
                 }
 
                 // Send lobby status based on current phase and player count
